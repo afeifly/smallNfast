@@ -359,7 +359,7 @@ Segment 2 starts 2600 s later — the gap produces a line break in the chart.
 point = { time: new Date(time - 3600000 * 8), value: v }
 ```
 
-The caller adds `+8 h` before calling and `DataUtil` subtracts it back, so **CSD timestamps should be raw UTC milliseconds** — the round-trip cancels out.
+The caller adds `+8 h` before calling and `DataUtil` subtracts it back. CSD header timestamps are RTC values, not Unix timestamps: the parser converts them using the local time-zone offset before exposing them as milliseconds. CSD export and header repair convert them back to RTC values.
 
 ---
 

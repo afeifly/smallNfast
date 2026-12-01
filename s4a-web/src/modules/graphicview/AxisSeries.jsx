@@ -363,9 +363,9 @@ class AxisSeries extends Component {
     const y = chartController.chartHeight;
 
     const formatMillisecond = d3.timeFormat('.%L'),
-          formatSecond = d3.timeFormat('%I:%M:%S'),
-          formatMinute = d3.timeFormat('%I:%M'),
-          formatHour = d3.timeFormat('%I %p'),
+          formatSecond = d3.timeFormat('%H:%M:%S'),
+          formatMinute = d3.timeFormat('%H:%M'),
+          formatHour = d3.timeFormat('%H:%M'),
           formatDay = d3.timeFormat('%m/%d'),
           formatWeek = d3.timeFormat('%m/%d'),
           formatMonth = d3.timeFormat('%B'),

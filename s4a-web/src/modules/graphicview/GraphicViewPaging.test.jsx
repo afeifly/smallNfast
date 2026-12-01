@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, act } from '@testing-library/react';
+import { render, act, waitFor } from '@testing-library/react';
 import React from 'react';
+import { scaleTime } from 'd3';
 import LineChart from './LineChart';
 import GraphicView from './index';
 import ChartController from './ChartController';
+import AxisSeries from './AxisSeries';
 import ChannelList from '../channel/ChannelList';
 import SplineGroup from './SplineGroup';
 import TestAPI from '../../api/TestAPI';
@@ -74,6 +76,29 @@ describe('Graphic View channel selection', () => {
     expect(checkboxes[4]).not.toBeChecked();
     expect(controller.selectedChannels).toHaveLength(4);
     localStorage.removeItem('selectedChannels');
+  });
+});
+
+describe('Graphic View time axis', () => {
+  it.each([
+    [new Date(2026, 0, 15, 12), new Date(2026, 0, 15, 22), '13:00'],
+    [new Date(2026, 0, 15, 13, 10), new Date(2026, 0, 15, 13, 20), '13:11'],
+    [new Date(2026, 0, 15, 13, 10, 0), new Date(2026, 0, 15, 13, 10, 10), '13:10:01'],
+    [new Date(2026, 0, 15, 0, 0), new Date(2026, 0, 15, 0, 10), '00:01'],
+  ])('renders 24-hour ticks at different zoom levels', async (start, end, expected) => {
+    let axis;
+    const chartController = {
+      chartX: 0,
+      chartHeight: 200,
+      xScale: scaleTime().domain([start, end]).range([0, 800]),
+    };
+    const { container } = render(<svg><AxisSeries ref={value => { axis = value; }} chartController={chartController} /></svg>);
+    axis.updateXAxis();
+    await waitFor(() => {
+      const labels = Array.from(container.querySelectorAll('#x-axis .tick text'), node => node.textContent);
+      expect(labels).toContain(expected);
+      expect(labels.join(' ')).not.toMatch(/\b(?:AM|PM)\b/);
+    });
   });
 });
 

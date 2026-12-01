@@ -1,8 +1,36 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import DataModifierEngine from './DataModifierEngine';
 import TestAPI from '../../api/TestAPI';
 
 describe('DataModifierEngine', () => {
+  it('exports modified CSD header times in RTC format', async () => {
+    const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
+    const download = vi.spyOn(DataModifierEngine, '_downloadBlob').mockImplementation(() => {});
+    const originalTable = TestAPI.getTablePage;
+    TestAPI.getTablePage = (idx, size, ids, cb) => {
+      cb({ rows: [{ values: { 1: 10 } }, { values: { 1: 11 } }] });
+    };
+
+    try {
+      const start = 1716380000000;
+      const result = await DataModifierEngine.exportModifiedFile({
+        fileName: 'test.csd',
+        startTimeMs: start,
+        stopTimeMs: start + 1000,
+        numSamples: 2,
+        sampleRate: 1,
+        channels: [{ channel_id: 1, name: 'Flow', unit: 'm3/h', resolution: 2 }],
+      }, {}, 'csd');
+      const header = new DataView(await result.file.arrayBuffer());
+      expect(header.getBigInt64(34 + 3032, false)).toBe(BigInt(start + 480 * 60000));
+      expect(header.getBigInt64(34 + 3040, false)).toBe(BigInt(start + 1000 + 480 * 60000));
+    } finally {
+      offset.mockRestore();
+      download.mockRestore();
+      TestAPI.getTablePage = originalTable;
+    }
+  });
+
   it('evaluates arithmetic operations correctly', () => {
     expect(DataModifierEngine.evalOp(10, 20, '+')).toBe(30);
     expect(DataModifierEngine.evalOp(50, 15, '-')).toBe(35);

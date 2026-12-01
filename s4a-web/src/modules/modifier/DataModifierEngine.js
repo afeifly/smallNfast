@@ -7,6 +7,7 @@
 
 import TestAPI from '../../api/TestAPI';
 import TauriSutoAPI from '../../api/TauriSutoAPI';
+import { timeToRtcLong } from '../../util/csdTime';
 
 const FILE_HEADER_LEN = 34;
 const PROTOCOL_HEADER_LEN = 3552;
@@ -1415,8 +1416,8 @@ export class DataModifierEngine {
     phDv.setInt32(3020, totalSamples, false);
     phDv.setInt32(3024, Math.round(intervalSec), false);
     phDv.setInt32(3028, 1000, false); // sample rate factor (ms)
-    phDv.setBigInt64(3032, BigInt(effectiveStartTimeMs), false);
-    phDv.setBigInt64(3040, BigInt(newStopTimeMs), false);
+    phDv.setBigInt64(3032, BigInt(timeToRtcLong(effectiveStartTimeMs)), false);
+    phDv.setBigInt64(3040, BigInt(timeToRtcLong(newStopTimeMs)), false);
 
     // 3. Channel Headers (918 bytes * numOutChannels)
     const chHeadersBuf = new ArrayBuffer(CHANNEL_HEADER_LEN * numOutChannels);

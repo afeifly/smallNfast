@@ -1,11 +1,60 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { classifyChannel } from '../analysis/LeakEngine.js';
 import CsdAPI from './CsdAPI';
 import { DOWNSAMPLING_MODE, setDownsamplingMode } from '../util/downsample';
+import { rtcLongToTime, timeToRtcLong } from '../util/csdTime';
 
 describe('CsdAPI Parser', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('encodes RTC times using the offset at the raw timestamp near an offset transition', () => {
+    const transition = Date.UTC(2024, 2, 10, 7);
+    vi.spyOn(Date.prototype, 'getTimezoneOffset')
+      .mockImplementation(function () { return this.getTime() < transition ? 300 : 240; });
+    const raw = Date.UTC(2024, 2, 10, 4, 30);
+    expect(timeToRtcLong(rtcLongToTime(raw))).toBe(raw);
+  });
+
+  it.each([-480, 330])('converts RTC headers and repairs them in RTC format with offset %i', async (offset) => {
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(offset);
+    const rawStart = Date.UTC(2024, 4, 22, 10);
+    const rawStop = rawStart + 2000;
+    const buffer = new ArrayBuffer(34 + 3552 + 918 + 2 * 12);
+    const view = new DataView(buffer);
+    view.setInt32(0, 1, false);
+    new Uint8Array(buffer, 4, 8).set(new TextEncoder().encode('SUTO CSD'));
+    view.setInt32(34 + 3016, 1, false);
+    view.setInt32(34 + 3020, 2, false);
+    view.setInt32(34 + 3024, 1, false);
+    view.setBigInt64(34 + 3032, BigInt(rawStart), false);
+    view.setBigInt64(34 + 3040, BigInt(rawStop), false);
+    const file = {
+      name: 'rtc.csd',
+      size: buffer.byteLength,
+      slice: (start, end) => ({ arrayBuffer: async () => buffer.slice(start, end) }),
+    };
+
+    expect(await CsdAPI.loadFile(file)).toBe(true);
+    const expectedStart = rawStart + offset * 60000;
+    expect(CsdAPI.getFileTimeRange()).toEqual({ start: expectedStart, stop: rawStop + offset * 60000 });
+    expect(CsdAPI.needsRepair()).toBeNull();
+    const page = await new Promise(resolve => CsdAPI.getTablePage(0, 2, [0], resolve));
+    expect(page.rows[0].timestampMs).toBe(expectedStart);
+    expect(page.rows[1].timestampMs).toBe(expectedStart + 1000);
+
+    view.setBigInt64(34 + 3040, 0n, false);
+    expect(await CsdAPI.loadFile(file)).toBe(true);
+    expect(CsdAPI.needsRepair().stopTime).toBe(true);
+    CsdAPI._applyHeaderPatchesToBuffer(buffer);
+    expect(view.getBigInt64(34 + 3032, false)).toBe(BigInt(rawStart));
+    expect(view.getBigInt64(34 + 3040, false)).toBe(BigInt(rawStop));
+    expect(await CsdAPI.loadFile(file)).toBe(true);
+    expect(CsdAPI.getFileTimeRange()).toEqual({ start: expectedStart, stop: rawStop + offset * 60000 });
+    expect(CsdAPI.needsRepair()).toBeNull();
+  });
+
   it('correctly parses CSD binary file headers and channel info', async () => {
     // 1. Construct mock CSD binary buffer
     const FILE_HEADER_LEN     = 34;
@@ -42,7 +91,7 @@ describe('CsdAPI Parser', () => {
     view.setInt32(protocolHeaderStart + 3020, numSamples, false);
     // rawSampleRate at offset 3024 of protocol header (1 second interval)
     view.setInt32(protocolHeaderStart + 3024, 1, false);
-    // startTime at 3032 (epoch timestamp)
+    // startTime at 3032 (RTC timestamp)
     const startTimeMs = 1716380000000; // May 2024
     view.setBigInt64(protocolHeaderStart + 3032, BigInt(startTimeMs), false);
     // stopTime at 3040
@@ -581,6 +630,7 @@ No.,Date Time,CH1 - mV,CH2 - mV
     expect(summary.totalRealSamples).toBe(5);
     expect(summary.totalMissingSamples).toBe(4); // 10:14:40, 10:14:50, 10:15:00, 10:15:10
     expect(summary.totalCsdSamples).toBe(9);
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480);
 
     // Setup Blob and download capturing
     const createdBlobs = [];
@@ -620,6 +670,8 @@ No.,Date Time,CH1 - mV,CH2 - mV
     // Parse Single CSD Buffer
     const singleBuffer = await createdBlobs[0].arrayBuffer();
     const singleDv = new DataView(singleBuffer);
+    expect(singleDv.getBigInt64(34 + 3032, false)).toBe(BigInt(summary.startTimeMs + 480 * 60000));
+    expect(singleDv.getBigInt64(34 + 3040, false)).toBe(BigInt(summary.stopTimeMs + 480 * 60000));
     
     // Check single CSD sample count (9 samples)
     expect(singleDv.getInt32(34 + 3020, false)).toBe(9);
@@ -643,6 +695,8 @@ No.,Date Time,CH1 - mV,CH2 - mV
     // CH2 has values: 20.0, 18.0, 19.0, 21.0 (min=18.0, max=21.0)
     const part1Buffer = await createdBlobs[1].arrayBuffer();
     const part1Dv = new DataView(part1Buffer);
+    expect(part1Dv.getBigInt64(34 + 3032, false)).toBe(BigInt(summary.segments[0].startTimeMs + 480 * 60000));
+    expect(part1Dv.getBigInt64(34 + 3040, false)).toBe(BigInt(summary.segments[0].stopTimeMs + 480 * 60000));
     expect(part1Dv.getInt32(34 + 3020, false)).toBe(4); // 4 samples
     // CH1 min/max in Part 1
     expect(part1Dv.getFloat64(34 + 3552 + 848 + 4, false)).toBe(10.0);
@@ -656,6 +710,8 @@ No.,Date Time,CH1 - mV,CH2 - mV
     // CH2 has value: 25.0 (min=25.0, max=25.0)
     const part2Buffer = await createdBlobs[2].arrayBuffer();
     const part2Dv = new DataView(part2Buffer);
+    expect(part2Dv.getBigInt64(34 + 3032, false)).toBe(BigInt(summary.segments[1].startTimeMs + 480 * 60000));
+    expect(part2Dv.getBigInt64(34 + 3040, false)).toBe(BigInt(summary.segments[1].stopTimeMs + 480 * 60000));
     expect(part2Dv.getInt32(34 + 3020, false)).toBe(1); // 1 sample
     // CH1 min/max in Part 2
     expect(part2Dv.getFloat64(34 + 3552 + 848 + 4, false)).toBe(15.0);

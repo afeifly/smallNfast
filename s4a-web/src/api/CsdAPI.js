@@ -34,6 +34,7 @@ import {
 import { promptLargeCsvChoice as _promptLargeCsvChoice, resolveLargeCsvChoice } from './LargeCsvPrompt';
 import { checkIsDesktop, checkIsDesktopHost } from '../util/platform';
 import { DOWNSAMPLING_MODE, getDownsamplingMode, scanBuckets } from '../util/downsample';
+import { rtcLongToTime, timeToRtcLong } from '../util/csdTime';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -356,15 +357,17 @@ async function _parseHeaders(file, target, buffer) {
   target.sampleIntervalSec = sampleRateRaw > 0 ? sampleRateRaw : 1;
   target.sampleRate = 1 / target.sampleIntervalSec;
 
-  target.startTimeMs = rawStart > 0 ? rawStart : Date.now() - 3600000;
+  const startTimeMs = rawStart > 0 ? rtcLongToTime(rawStart) : 0;
+  const stopTimeMs = rawStop > 0 ? rtcLongToTime(rawStop) : 0;
+  target.startTimeMs = startTimeMs > 0 && startTimeMs <= MAX_TS ? startTimeMs : Date.now() - 3600000;
 
   // Stop time — trust the header only when it is valid and consistent with the (repaired)
   // sample count; otherwise derive it from start + samples × interval.
   const computedStop = target.startTimeMs + target.numSamples * target.sampleIntervalSec * 1000;
   let repairedStop = false;
-  if (rawStop > 0 && rawStop >= target.startTimeMs
-    && Math.abs(rawStop - computedStop) <= target.sampleIntervalSec * 1000 * 2) {
-    target.stopTimeMs = rawStop;
+  if (stopTimeMs > 0 && stopTimeMs <= MAX_TS && stopTimeMs >= target.startTimeMs
+    && Math.abs(stopTimeMs - computedStop) <= target.sampleIntervalSec * 1000 * 2) {
+    target.stopTimeMs = stopTimeMs;
   } else {
     target.stopTimeMs = computedStop;
     repairedStop = true;
@@ -376,7 +379,7 @@ async function _parseHeaders(file, target, buffer) {
   target.repairInfo = {
     sampleCount: rawSamplesAsStored !== target.numSamples,
     stopTime: repairedStop,
-    startTime: rawStart <= 0,
+    startTime: startTimeMs <= 0 || startTimeMs > MAX_TS,
     dataPointer: fileHeaderDataPtr <= 0,
     sampleRateFactor: rawFactor <= 0,
     pref: rawPref === 0 || rawPref === -1,
@@ -1656,8 +1659,8 @@ const CsdAPI = {
     addInt32(34 + 3020, _numSamples);
     addInt32(34 + 3024, Math.max(1, Math.round(_sampleIntervalSec)));
     if (_headerRepairInfo.sampleRateFactor) addInt32(34 + 3028, 1000);
-    addInt64(34 + 3032, _startTimeMs);
-    addInt64(34 + 3040, _stopTimeMs);
+    addInt64(34 + 3032, timeToRtcLong(_startTimeMs));
+    addInt64(34 + 3040, timeToRtcLong(_stopTimeMs));
 
     // Channel headers (starts at 3586). Repaired only when the originals are unusable.
     if (_headerRepairInfo.channelNumbers || _headerRepairInfo.pref) {

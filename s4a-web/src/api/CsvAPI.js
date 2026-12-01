@@ -10,6 +10,7 @@
 
 import TauriSutoAPI from './TauriSutoAPI';
 import { DOWNSAMPLING_MODE, getDownsamplingMode, scanBuckets } from '../util/downsample';
+import { timeToRtcLong } from '../util/csdTime';
 
 // ── State variables ───────────────────────────────────────────────────────────
 let _fileLoaded = false;
@@ -1627,8 +1628,8 @@ const CsvAPI = {
     phDv.setInt32(3020, totalSamples,  false);              // sample count
     phDv.setInt32(3024, Math.round(intervalSec), false);    // sample interval (sec)
     phDv.setInt32(3028, 1000, false);                       // sample rate factor (ms)
-    phDv.setBigInt64(3032, BigInt(_startTimeMs), false);    // start time ms
-    phDv.setBigInt64(3040, BigInt(_stopTimeMs),  false);    // stop time ms
+    phDv.setBigInt64(3032, BigInt(timeToRtcLong(_startTimeMs)), false);
+    phDv.setBigInt64(3040, BigInt(timeToRtcLong(_stopTimeMs)), false);
 
     // ── 3. Channel Headers (918 bytes × numChannels) ──────────────────────────
     const chHeadersBuf = new ArrayBuffer(CHANNEL_HEADER_LEN * _numChannels);
@@ -1948,8 +1949,8 @@ const CsvAPI = {
       dv.setInt32(3020, segSamples,   false);
       dv.setInt32(3024, Math.round(intervalSec), false);
       dv.setInt32(3028, 1000, false);                          // sample rate factor (ms)
-      dv.setBigInt64(3032, BigInt(segStartMs), false);
-      dv.setBigInt64(3040, BigInt(segStopMs),  false);
+      dv.setBigInt64(3032, BigInt(timeToRtcLong(segStartMs)), false);
+      dv.setBigInt64(3040, BigInt(timeToRtcLong(segStopMs)), false);
       return buf;
     }
 

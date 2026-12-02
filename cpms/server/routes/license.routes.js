@@ -4,6 +4,8 @@ module.exports = app => {
 
     var router = require("express").Router();
     router.post("/", checkAuth, licenseController.create);
+    router.get("/:id", checkAuth, licenseController.findDetail);
+    router.put("/:id/reset-imei", checkAuth, licenseController.resetImei);
     // Delete a User with id
     router.delete("/:id", licenseController.delete);
     app.use("/api/license", router);

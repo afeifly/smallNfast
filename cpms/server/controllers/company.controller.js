@@ -103,9 +103,17 @@ exports.findAll = (req, res) => {
 
   const offset = req.body.offset;
   const limit = req.body.limit;
-  logger.debug(`find all compay by o:${offset} l:${limit}`);
+  const keyword = (req.body.keyword || '').trim();
+  logger.debug(`find all compay by o:${offset} l:${limit} k:${keyword}`);
+  const where = { active: 1 };
+  if (keyword) {
+    where[Op.or] = [
+      { companyname: { [Op.like]: `%${keyword}%` } },
+      { contact: { [Op.like]: `%${keyword}%` } }
+    ];
+  }
   Company.findAndCountAll({
-    where: { active: 1 },
+    where: where,
     offset: offset,
     limit: limit
   })
@@ -122,7 +130,10 @@ exports.findAll = (req, res) => {
 };
 
 exports.findAllNames = (req, res) => {
-  Company.findAll({ attributes: ['id', 'companyname'] })
+  Company.findAll({
+    attributes: ['id', 'companyname'],
+    where: { active: 1 }
+  })
     .then(data => {
       res.send(data);
     })

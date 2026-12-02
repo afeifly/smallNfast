@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -7,6 +7,7 @@ import TableRow from '@mui/material/TableRow';
 import Paper from '@mui/material/Paper';
 import Button from '@mui/material/Button';
 import TextField from '@mui/material/TextField';
+import Autocomplete from '@mui/material/Autocomplete';
 import Snackbar from '@mui/material/Snackbar';
 import IconButton from '@mui/material/IconButton';
 import Breadcrumbs from '@mui/material/Breadcrumbs';
@@ -18,6 +19,9 @@ import DeviceHubIcon from '@mui/icons-material/DeviceHub';
 import EditIcon from '@mui/icons-material/Edit';
 import AddIcon from '@mui/icons-material/Add';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import SearchIcon from '@mui/icons-material/Search';
+import ClearIcon from '@mui/icons-material/Clear';
+import InputAdornment from '@mui/material/InputAdornment';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
@@ -56,16 +60,23 @@ export default function Companys(props) {
   const [newContactPhone, setNewContactPhone] = useState("");
   const [newContactEmail, setNewContactEmail] = useState("");
   const [dialogForEdit, setDialogForEdit] = useState(false);
+  const [allCompanies, setAllCompanies] = useState([]);
+  const [filterKeyword, setFilterKeyword] = useState('');
+  const filterTimerRef = useRef(null);
 
 
   const [deleteInfo, setDeleteInfo] = useState('');
   const [deleteKey, setDeleteKey] = useState(null);
   const [confirmDOpen, setConfirmDOpen] = useState(false);
+  const [dupConfirmOpen, setDupConfirmOpen] = useState(false);
   const [errOpen, setErrOpen] = useState(false);
   const [errMsg, setErrMsg] = useState("Err");
 
   useEffect(() => {
-    loadCompany(0, rowsPerPage);
+    loadCompany(0, rowsPerPage, '');
+    return () => {
+      if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+    };
   }, []);
 
 
@@ -73,17 +84,44 @@ export default function Companys(props) {
     setContactOpen(false);
     setAddCompanyOpen(false);
     setConfirmDOpen(false);
+    setDupConfirmOpen(false);
 
   }
 
-  function loadCompany(offset, limit) {
+  function loadCompany(offset, limit, keyword = filterKeyword) {
     API.post(`company/page`, {
       offset: offset,
-      limit: limit
+      limit: limit,
+      keyword: keyword
     })
       .then(res => {
         setTotalRows(res.data.count);
         setRows(res.data.rows);
+      }).catch(() => {
+      })
+  }
+
+  function handleFilterChange(event) {
+    const value = event.target.value;
+    setFilterKeyword(value);
+    if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+    filterTimerRef.current = setTimeout(() => {
+      setPage(0);
+      loadCompany(0, rowsPerPage, value);
+    }, 250);
+  }
+
+  function handleClearFilter() {
+    if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+    setFilterKeyword('');
+    setPage(0);
+    loadCompany(0, rowsPerPage, '');
+  }
+
+  function loadAllCompanyNames() {
+    API.get(`company/allnames`)
+      .then(res => {
+        setAllCompanies(res.data || []);
       }).catch(() => {
       })
   }
@@ -103,6 +141,14 @@ export default function Companys(props) {
     setErrOpen(false)
   }
   function handleClickOK() {
+    if (isDuplicateName) {
+      setDupConfirmOpen(true);
+      return;
+    }
+    submitCompany();
+  }
+
+  function submitCompany() {
     console.log(`c:${newCompanyName} a:${newAddress} p:${newContact} p: ${newContactPhone} m: ${newContactEmail}`);
 
     if (dialogForEdit) {
@@ -118,8 +164,9 @@ export default function Companys(props) {
         handleCloseDialog();
         loadCompany(page * rowsPerPage, rowsPerPage);
       }).catch(() => {
+        setDupConfirmOpen(false);
         setErrOpen(true)
-        setErrMsg(`Create company ${newCompanyName} fail`);
+        setErrMsg(`Update company ${newCompanyName} fail`);
       })
     } else {
       API.post(`company`, {
@@ -133,6 +180,7 @@ export default function Companys(props) {
         handleCloseDialog();
         loadCompany(0, rowsPerPage);
       }).catch(() => {
+        setDupConfirmOpen(false);
         setErrOpen(true)
         setErrMsg(`Create company ${newCompanyName} fail`);
       })
@@ -145,9 +193,6 @@ export default function Companys(props) {
     setContact(contact);
     setContactEmail(email);
 
-  }
-  function handleCompanyNameChange(event) {
-    setNewCompanyName(event.target.value);
   }
   function handleCompanyContactChange(event) {
     setNewContact(event.target.value);
@@ -176,8 +221,10 @@ export default function Companys(props) {
     setNewContactEmail('');
     setNewContactPhone('');
     setNewAddress('');
+    setEditCompanyId(null);
     setDialogForEdit(false);
     setAddCompanyOpen(true);
+    loadAllCompanyNames();
   }
   function handleDelete(id,name) {
     setDeleteInfo(`Company ${name}`);
@@ -198,6 +245,7 @@ export default function Companys(props) {
   function handleClickEditCompany(company) {
     setDialogForEdit(true);
     setAddCompanyOpen(true);
+    loadAllCompanyNames();
     console.log(`${company.id} ${company.companyname} ${company.contact} ${company.phone} ${company.email} ${company.address}`);
     setEditCompanyId(company.id);
     setNewCompanyName(company.companyname);
@@ -206,6 +254,18 @@ export default function Companys(props) {
     setNewContactPhone(company.phone);
     setNewAddress(company.address);
   }
+
+  const existingCompanyNames = Array.from(
+    new Set(
+      allCompanies
+        .filter(c => c.companyname && (!dialogForEdit || c.id !== editCompanyId))
+        .map(c => c.companyname)
+    )
+  );
+  const trimmedCompanyName = (newCompanyName || '').trim().toLowerCase();
+  const isDuplicateName =
+    trimmedCompanyName.length > 0 &&
+    existingCompanyNames.some(name => name.trim().toLowerCase() === trimmedCompanyName);
   function handleShowSensor(companyId, companyName) {
 
     navigate(Constant.HREF_SENSORS, {
@@ -225,14 +285,36 @@ export default function Companys(props) {
         // spacing={2}
         container
         direction="row"
-        justifyContent="space-between"
-        alignItems="flex-start"
+        justifyContent="flex-start"
+        alignItems="center"
       >
         <Breadcrumbs
           sx={{ m: 2 }}
           aria-label="breadcrumb">
           <Typography color="text.primary">Companys</Typography>
         </Breadcrumbs>
+
+        <TextField
+          size="small"
+          placeholder="Filter company or contact..."
+          value={filterKeyword}
+          onChange={handleFilterChange}
+          sx={{ my: 1.5, ml: 1, width: 260 }}
+          InputProps={{
+            startAdornment: (
+              <InputAdornment position="start">
+                <SearchIcon fontSize="small" />
+              </InputAdornment>
+            ),
+            endAdornment: filterKeyword ? (
+              <InputAdornment position="end">
+                <IconButton size="small" aria-label="clear filter" onClick={handleClearFilter}>
+                  <ClearIcon fontSize="small" />
+                </IconButton>
+              </InputAdornment>
+            ) : null,
+          }}
+        />
 
         <Tooltip title="Add company">
           <Fab
@@ -359,15 +441,40 @@ export default function Companys(props) {
           {dialogForEdit ? 'Update Company' : 'Create Company'}
         </DialogTitle>
         <DialogContent>
-          <TextField
-            autoFocus
-            margin="dense"
-            id="name"
-            label="Company name"
-            onChange={handleCompanyNameChange}
-            value={newCompanyName}
-            fullWidth
-            variant="standard"
+          <Autocomplete
+            freeSolo
+            options={existingCompanyNames}
+            inputValue={newCompanyName}
+            onInputChange={(event, value) => {
+              setNewCompanyName(value);
+            }}
+            renderOption={(props, option) => (
+              <li {...props} key={option}>
+                <Typography variant="body2" sx={{ flexGrow: 1 }}>
+                  {option}
+                </Typography>
+                <Typography variant="caption" color="warning.main" sx={{ ml: 2 }}>
+                  exists
+                </Typography>
+              </li>
+            )}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                autoFocus
+                margin="dense"
+                id="name"
+                label="Company name"
+                fullWidth
+                variant="standard"
+                error={isDuplicateName}
+                helperText={
+                  isDuplicateName
+                    ? 'Warning: this company name already exists'
+                    : 'Matching existing companies will appear as tips while typing'
+                }
+              />
+            )}
           />
           <TextField
             margin="dense"
@@ -407,6 +514,29 @@ export default function Companys(props) {
           <Button onClick={handleCloseDialog}>Cancel</Button>
           <Button onClick={handleClickOK}>
             {dialogForEdit ? 'Update' : 'Create'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog
+        open={dupConfirmOpen}
+        onClose={() => setDupConfirmOpen(false)}
+        aria-labelledby="dup-company-dialog-title"
+        aria-describedby="dup-company-dialog-description"
+      >
+        <DialogTitle id="dup-company-dialog-title">
+          Duplicate Company Warning
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText id="dup-company-dialog-description">
+            {`Company "${newCompanyName}" already exists. Are you sure you want to ${dialogForEdit ? 'save this duplicate name' : 'create a duplicate company'}?`}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setDupConfirmOpen(false)} autoFocus>
+            Cancel
+          </Button>
+          <Button color="warning" onClick={submitCompany}>
+            {dialogForEdit ? 'Update Anyway' : 'Create Anyway'}
           </Button>
         </DialogActions>
       </Dialog>

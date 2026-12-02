@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
@@ -14,10 +14,14 @@ import { useNavigate } from "react-router-dom"
 import EditIcon from '@mui/icons-material/Edit';
 import AddIcon from '@mui/icons-material/Add';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import SearchIcon from '@mui/icons-material/Search';
+import ClearIcon from '@mui/icons-material/Clear';
+import InputAdornment from '@mui/material/InputAdornment';
 import Tooltip from '@mui/material/Tooltip';
 import { Grid } from '@mui/material';
 import { useLocation } from 'react-router-dom';
 import TextField from '@mui/material/TextField';
+import Autocomplete from '@mui/material/Autocomplete';
 import Dialog from '@mui/material/Dialog';
 import DialogActions from '@mui/material/DialogActions';
 import DialogContent from '@mui/material/DialogContent';
@@ -60,6 +64,7 @@ export default function Customers(props) {
     const [authTypeValue, setAuthTypeValue] = useState('calibrationuser');
 
     const [confirmDOpen, setConfirmDOpen] = useState(false);
+    const [dupConfirmOpen, setDupConfirmOpen] = useState(false);
     const [addUserOpen, setAddUserOpen] = useState(false);
     const [addLicenseOpen, setAddlicenseOpen] = useState(false);
     const [addLicenseForUserName, setAddlicenseForUser] = useState('');
@@ -75,23 +80,52 @@ export default function Customers(props) {
 
 
     const [dialogForEdit, setDialogForEdit] = useState(false);
+    const [allCustomers, setAllCustomers] = useState([]);
+    const [filterKeyword, setFilterKeyword] = useState('');
+    const filterTimerRef = useRef(null);
 
     const companyId = location.state.companyId;
     const companyName = location.state.companyName;
 
     useEffect(() => {
-        loadCustomer(0, rowsPerPage);
+        loadCustomer(0, rowsPerPage, '');
+        return () => {
+            if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+        };
     }, []);
-    function loadCustomer(offset, limit) {
+    function loadCustomer(offset, limit, keyword = filterKeyword) {
         API.post(`customer/page`, {
             id: companyId,
             offset: offset,
-            limit: limit
+            limit: limit,
+            keyword: keyword
         })
             .then(res => {
                 setTotalRows(res.data.count);
                 setRows(res.data.rows);
                 console.log(res.data);
+            }).catch(() => {
+            })
+    }
+    function handleFilterChange(event) {
+        const value = event.target.value;
+        setFilterKeyword(value);
+        if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+        filterTimerRef.current = setTimeout(() => {
+            setPage(0);
+            loadCustomer(0, rowsPerPage, value);
+        }, 250);
+    }
+    function handleClearFilter() {
+        if (filterTimerRef.current) clearTimeout(filterTimerRef.current);
+        setFilterKeyword('');
+        setPage(0);
+        loadCustomer(0, rowsPerPage, '');
+    }
+    function loadAllCustomerNames() {
+        API.get(`customer/allnames/${companyId}`)
+            .then(res => {
+                setAllCustomers(res.data || []);
             }).catch(() => {
             })
     }
@@ -118,6 +152,7 @@ export default function Customers(props) {
         setAddlicenseOpen(false);
         setShowQRCodeOpen(false);
         setConfirmDOpen(false);
+        setDupConfirmOpen(false);
     }
 
     function handleAddCustomerClick() {
@@ -126,19 +161,36 @@ export default function Customers(props) {
         setNewUser('');
         setEditUserId(null);
         setDialogForEdit(false);
+        loadAllCustomerNames();
     }
     function handleClickEditUser(user) {
         setDialogForEdit(true);
         setAddUserOpen(true);
         setNewUser(user.username);
         setEditUserId(user.id);
+        loadAllCustomerNames();
 
     }
-    function handleUsernameChange(event) {
-        setNewUser(event.target.value)
-    }
+    const existingUsernames = Array.from(
+        new Set(
+            allCustomers
+                .filter(c => c.username && (!dialogForEdit || c.id !== editUserId))
+                .map(c => c.username)
+        )
+    );
+    const trimmedUsername = (newUser || '').trim().toLowerCase();
+    const isDuplicateUser =
+        trimmedUsername.length > 0 &&
+        existingUsernames.some(name => name.trim().toLowerCase() === trimmedUsername);
     function handleOKConfirm() {
+        if (isDuplicateUser) {
+            setDupConfirmOpen(true);
+            return;
+        }
+        submitCustomer();
+    }
 
+    function submitCustomer() {
         if (dialogForEdit) {
             API.put(`customer`, {
                 username: newUser,
@@ -147,6 +199,7 @@ export default function Customers(props) {
                 handleCloseDialog();
                 loadCustomer(page * rowsPerPage, rowsPerPage);
             }).catch(() => {
+                setDupConfirmOpen(false);
             })
         } else {
             API.post(`customer`, {
@@ -156,6 +209,7 @@ export default function Customers(props) {
                 handleCloseDialog();
                 loadCustomer(page * rowsPerPage, rowsPerPage);
             }).catch(() => {
+                setDupConfirmOpen(false);
             })
         }
     }
@@ -280,8 +334,8 @@ export default function Customers(props) {
                 // spacing={2}
                 container
                 direction="row"
-                justifyContent="space-between"
-                alignItems="flex-start"
+                justifyContent="flex-start"
+                alignItems="center"
             >
                 <Breadcrumbs
                     sx={{ m: 2 }}
@@ -295,6 +349,27 @@ export default function Customers(props) {
                     </Link>
                     <Typography color="text.primary">{`(${companyName}) Customer`}</Typography>
                 </Breadcrumbs>
+                <TextField
+                    size="small"
+                    placeholder="Filter user..."
+                    value={filterKeyword}
+                    onChange={handleFilterChange}
+                    sx={{ my: 1.5, ml: 1, width: 260 }}
+                    InputProps={{
+                        startAdornment: (
+                            <InputAdornment position="start">
+                                <SearchIcon fontSize="small" />
+                            </InputAdornment>
+                        ),
+                        endAdornment: filterKeyword ? (
+                            <InputAdornment position="end">
+                                <IconButton size="small" aria-label="clear filter" onClick={handleClearFilter}>
+                                    <ClearIcon fontSize="small" />
+                                </IconButton>
+                            </InputAdornment>
+                        ) : null,
+                    }}
+                />
                 <Tooltip title="Add customer">
                     <Fab
                         onClick={handleAddCustomerClick}
@@ -435,18 +510,42 @@ export default function Customers(props) {
                 <DialogTitle id="alert-dialog-title">
                     {dialogForEdit ? 'Update user' : 'Create user'}
                 </DialogTitle>
-                <DialogContent>
-
-                    <TextField
-                        margin="dense"
-                        id="contact"
-                        value={newUser}
-                        onChange={handleUsernameChange}
-                        label="User name"
-                        fullWidth
-                        variant="standard"
+                <DialogContent sx={{ minWidth: 360 }}>
+                    <Autocomplete
+                        freeSolo
+                        options={existingUsernames}
+                        inputValue={newUser}
+                        onInputChange={(event, value) => {
+                            setNewUser(value);
+                        }}
+                        renderOption={(props, option) => (
+                            <li {...props} key={option}>
+                                <Typography variant="body2" sx={{ flexGrow: 1 }}>
+                                    {option}
+                                </Typography>
+                                <Typography variant="caption" color="warning.main" sx={{ ml: 2 }}>
+                                    exists
+                                </Typography>
+                            </li>
+                        )}
+                        renderInput={(params) => (
+                            <TextField
+                                {...params}
+                                autoFocus
+                                margin="dense"
+                                id="contact"
+                                label="User name"
+                                fullWidth
+                                variant="standard"
+                                error={isDuplicateUser}
+                                helperText={
+                                    isDuplicateUser
+                                        ? 'Warning: this user name already exists'
+                                        : 'Matching existing users will appear as tips while typing'
+                                }
+                            />
+                        )}
                     />
-
                 </DialogContent>
                 <DialogActions>
                     <Button onClick={handleCloseDialog}>Cancel</Button>
@@ -505,6 +604,29 @@ export default function Customers(props) {
                 </DialogActions>
             </Dialog>
 
+            <Dialog
+                open={dupConfirmOpen}
+                onClose={() => setDupConfirmOpen(false)}
+                aria-labelledby="dup-user-dialog-title"
+                aria-describedby="dup-user-dialog-description"
+            >
+                <DialogTitle id="dup-user-dialog-title">
+                    Duplicate User Warning
+                </DialogTitle>
+                <DialogContent>
+                    <DialogContentText id="dup-user-dialog-description">
+                        {`User "${newUser}" already exists in ${companyName}. Are you sure you want to ${dialogForEdit ? 'save this duplicate name' : 'create a duplicate user'}?`}
+                    </DialogContentText>
+                </DialogContent>
+                <DialogActions>
+                    <Button onClick={() => setDupConfirmOpen(false)} autoFocus>
+                        Cancel
+                    </Button>
+                    <Button color="warning" onClick={submitCustomer}>
+                        {dialogForEdit ? 'Update Anyway' : 'Create Anyway'}
+                    </Button>
+                </DialogActions>
+            </Dialog>
             <Dialog
                 open={confirmDOpen}
                 onClose={handleCloseDialog}

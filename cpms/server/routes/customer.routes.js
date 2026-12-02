@@ -7,6 +7,7 @@ module.exports = app => {
     router.post("/", checkAuth, customerController.create);
   
     router.post("/page", checkAuth, customerController.findAll);
+    router.get("/allnames/:companyId", checkAuth, customerController.findAllNames);
     router.put("/", checkAuth, customerController.update);
   
     // Delete a User with id

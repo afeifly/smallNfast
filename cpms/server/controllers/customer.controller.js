@@ -83,13 +83,19 @@ exports.findAll = (req, res) => {
   const companyId = req.body.id;
   const offset = req.body.offset;
   const limit = req.body.limit;
-  logger.debug(`find all customer for c:${companyId} by o:${offset} l:${limit}`);
+  const keyword = (req.body.keyword || '').trim();
+  logger.debug(`find all customer for c:${companyId} by o:${offset} l:${limit} k:${keyword}`);
+
+  const where = {
+    companyId: companyId,
+    active: 1
+  };
+  if (keyword) {
+    where.username = { [Op.like]: `%${keyword}%` };
+  }
 
   Customer.findAndCountAll({
-    where: {
-      companyId: companyId,
-      active: 1
-    },
+    where: where,
     include: [{
       model: License, 
       required: false,
@@ -132,6 +138,27 @@ exports.update = (req, res) => {
       res.status(500).send({
         message:
           err.message || "Some error occurred while retrieving Company."
+      });
+    });
+};
+
+exports.findAllNames = (req, res) => {
+  const companyId = req.params.companyId;
+  Customer.findAll({
+    attributes: ['id', 'username'],
+    where: {
+      companyId: companyId,
+      active: 1
+    }
+  })
+    .then(data => {
+      res.send(data);
+    })
+    .catch(err => {
+      logger.error(err.message);
+      res.status(500).send({
+        message:
+          err.message || "Some error occurred while retrieving Customer names."
       });
     });
 };

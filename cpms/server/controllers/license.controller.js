@@ -1,5 +1,8 @@
 const db = require("../models");
 const License = db.license;
+const Customer = db.customer;
+const Company = db.company;
+const User = db.user;
 const Op = db.Sequelize.Op;
 const logger = require("../log");
 
@@ -44,6 +47,76 @@ exports.create = (req, res) => {
       });
     });
 };
+exports.findDetail = async (req, res) => {
+  const id = req.params.id;
+  logger.debug(`Find detail for [license] ${id}`);
+  try {
+    const license = await License.findByPk(id);
+    if (!license) {
+      res.status(404).send({
+        message: `License ${id} not found`
+      });
+      return;
+    }
+    const customer = license.customerId
+      ? await Customer.findByPk(license.customerId)
+      : null;
+    const company = customer && customer.companyId
+      ? await Company.findByPk(customer.companyId)
+      : null;
+    res.send({
+      license,
+      customer,
+      company
+    });
+  } catch (err) {
+    logger.error(err.message);
+    res.status(500).send({
+      message: err.message || `Error retrieving license ${id}`
+    });
+  }
+};
+
+exports.resetImei = async (req, res) => {
+  const id = req.params.id;
+  const username = req.user && req.user.name;
+  logger.info(`Reset IMEI requested for [license] ${id} by ${username}`);
+  try {
+    const user = username ? await User.findOne({ where: { username } }) : null;
+    if (!user || user.role !== 1) {
+      res.status(403).send({
+        message: "Admin permission required"
+      });
+      return;
+    }
+    const license = await License.findByPk(id);
+    if (!license) {
+      res.status(404).send({
+        message: `License ${id} not found`
+      });
+      return;
+    }
+    await License.update({ imei: null }, { where: { id } });
+    const updatedLicense = await License.findByPk(id);
+    const customer = updatedLicense.customerId
+      ? await Customer.findByPk(updatedLicense.customerId)
+      : null;
+    const company = customer && customer.companyId
+      ? await Company.findByPk(customer.companyId)
+      : null;
+    res.send({
+      license: updatedLicense,
+      customer,
+      company
+    });
+  } catch (err) {
+    logger.error(err.message);
+    res.status(500).send({
+      message: err.message || `Error resetting IMEI for license ${id}`
+    });
+  }
+};
+
 exports.delete = (req, res) => {
   const id = req.params.id;
 

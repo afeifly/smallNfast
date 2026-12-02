@@ -41,8 +41,8 @@ import FormLabel from '@mui/material/FormLabel';
 import TopBar from '../Bar/TopBar';
 import API from '../../common/api';
 import * as Constant from '../../common/Constant';
-import MD5 from "crypto-js/md5";
-import QRCode from 'qrcode.react'
+import LicenseDetailDialog from '../../common/LicenseDetailDialog';
+import Snackbar from '@mui/material/Snackbar';
 import Cookies from 'js-cookie';
 
 
@@ -70,9 +70,10 @@ export default function Customers(props) {
     const [addLicenseForUserName, setAddlicenseForUser] = useState('');
     const [addLicenseForUserId, setAddlicenseForUserId] = useState('');
 
-    const [showQRCodeOpen, setShowQRCodeOpen] = useState(false);
-    const [qrCodeValue, setQRCodeValue] = useState('');
-    const [qrLicense, setQRLicense] = useState('');
+    const [licenseDetailOpen, setLicenseDetailOpen] = useState(false);
+    const [selectedLicenseDetail, setSelectedLicenseDetail] = useState(null);
+    const [notifyOpen, setNotifyOpen] = useState(false);
+    const [notifyMsg, setNotifyMsg] = useState('');
     const [deleteInfo, setDeleteInfo] = useState('');
     const [deleteKey, setDeleteKey] = useState(null);
     const [deleteType, setDeleteType] = useState('');
@@ -150,7 +151,7 @@ export default function Customers(props) {
     function handleCloseDialog() {
         setAddUserOpen(false);
         setAddlicenseOpen(false);
-        setShowQRCodeOpen(false);
+        setLicenseDetailOpen(false);
         setConfirmDOpen(false);
         setDupConfirmOpen(false);
     }
@@ -269,27 +270,9 @@ export default function Customers(props) {
 
     }
 
-    function handleLicenseClick(id) {
-        console.log(MD5(`this_is_license_salt/${id}`).toString());
-        setShowQRCodeOpen(true);
-        const md5Value = MD5(`this_is_license_salt/${id}`).toString();
-        setQRCodeValue(`license/${id}/${md5Value}`);
-        setQRLicense(id);
-    }
-    function handleDownloadQRCode() {
-        var canvas = document.getElementById("qr-canvas");
-        var ctx = canvas.getContext('2d');
-
-        ctx.font = "2px Arial";
-        ctx.fillStyle = "black";
-        ctx.fillText(qrLicense, 4, 39);
-
-
-        var url = canvas.toDataURL("image/png");
-        var link = document.createElement('a');
-        link.download = `${qrLicense}.png`;
-        link.href = url;
-        link.click();
+    function handleLicenseClick(lic) {
+        setSelectedLicenseDetail({ license: lic });
+        setLicenseDetailOpen(true);
     }
 
     function handleLicenseDelete(id) {
@@ -407,23 +390,24 @@ export default function Customers(props) {
                             </TableCell>
                             <TableCell align="left">
                                 {/* {row.licenses[0].id} */}
-                                {row.licenses && row.licenses.map(lic => (
-                                    <Tooltip
-                                        key={lic.id}
-                                        title={`sensor: ${lic.sensorlist}, exclude: ${lic.excludesensorlist}, authorization: ${lic.auth}`} >
-                                        <Chip
+                                {row.licenses && row.licenses.map(lic => {
+                                    const isBound = Boolean(lic.imei && lic.imei !== 'null' && lic.imei !== 'undefined');
+                                    return (
+                                        <Tooltip
                                             key={lic.id}
-                                            label={lic.id}
-                                            variant="outlined"
-                                            sx={{ marginRight: "5px" }}
-                                            onClick={() => handleLicenseClick(
-                                                lic.id,
-                                                lic.sensorList,
-                                                lic.excludesensorList
-                                            )}
-                                            onDelete={() => handleLicenseDelete(lic.id)}
-                                        /></Tooltip>
-                                ))}
+                                            title={`${lic.app || ''} | ${isBound ? `Bound (${lic.imei})` : 'Unbound'} | sensor: ${lic.sensorlist}, exclude: ${lic.excludesensorlist}, auth: ${lic.auth}`} >
+                                            <Chip
+                                                key={lic.id}
+                                                label={lic.id}
+                                                color={isBound ? 'warning' : 'success'}
+                                                variant="outlined"
+                                                sx={{ marginRight: "5px", marginBottom: "4px" }}
+                                                onClick={() => handleLicenseClick(lic)}
+                                                onDelete={() => handleLicenseDelete(lic.id)}
+                                            />
+                                        </Tooltip>
+                                    );
+                                })}
 
                             </TableCell>
                             <TableCell align="center">
@@ -468,38 +452,28 @@ export default function Customers(props) {
                 onPageChange={handleChangePage}
                 onRowsPerPageChange={handleChangeRowsPerPage}
             />
-            <Dialog
-                open={showQRCodeOpen}
+            <LicenseDetailDialog
+                open={licenseDetailOpen}
                 onClose={handleCloseDialog}
-                aria-labelledby="alert-dialog-title"
-                aria-describedby="alert-dialog-description"
-            >
-                <DialogTitle id="alert-dialog-title">
-                    {'License QR-code'}
-                </DialogTitle>
-                <DialogContent>
-                    <DialogContentText
-                        sx={{ textAlign: "center" }}
-                    >
-                        {qrLicense}
-                    </DialogContentText>
-                    <br></br>
-                    <QRCode
-                        id="qr-canvas"
-                        value={qrCodeValue}  //value参数为生成二维码的链接
-                        size={200} //二维码的宽高尺寸
-                        fgColor="#000000"  //二维码的颜色
-                        includeMargin={true}
-                    />
-
-                </DialogContent>
-                <DialogActions>
-                    <Button onClick={handleCloseDialog}>Cancel</Button>
-                    <Button onClick={handleDownloadQRCode}>
-                        {'Download'}
-                    </Button>
-                </DialogActions>
-            </Dialog>
+                licenseDetail={selectedLicenseDetail}
+                showOwnerInfo={false}
+                isAdmin={Cookies.get(Constant.COOKIE_ROLE) === "1"}
+                onLicenseUpdated={(data) => {
+                    setSelectedLicenseDetail(data);
+                    loadCustomer(page * rowsPerPage, rowsPerPage);
+                }}
+                onNotify={(msg) => {
+                    setNotifyMsg(msg);
+                    setNotifyOpen(true);
+                }}
+            />
+            <Snackbar
+                anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+                open={notifyOpen}
+                autoHideDuration={6000}
+                onClose={() => setNotifyOpen(false)}
+                message={<span>{notifyMsg}</span>}
+            />
 
             <Dialog
                 open={addUserOpen}

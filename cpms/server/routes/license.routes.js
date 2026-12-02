@@ -7,7 +7,7 @@ module.exports = app => {
     router.get("/:id", checkAuth, licenseController.findDetail);
     router.put("/:id/reset-imei", checkAuth, licenseController.resetImei);
     // Delete a User with id
-    router.delete("/:id", licenseController.delete);
+    router.delete("/:id", checkAuth, licenseController.delete);
     app.use("/api/license", router);
   };
   

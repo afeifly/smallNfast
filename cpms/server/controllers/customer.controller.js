@@ -66,14 +66,14 @@ exports.deactive = (req, res) => {
       });
     } else {
       res.send({
-        message: `Cannot Deactive Customer with username=${username}. Maybe Cusotmer was not found!`
+        message: `Cannot Deactive Customer with id=${id}. Maybe Customer was not found!`
       });
     }
   })
     .catch(err => {
       logger.error(err.message);
       res.status(500).send({
-        message: "Could not deactive Customer with username=" + username
+        message: "Could not deactive Customer with id=" + id
       });
     });
 };

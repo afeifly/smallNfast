@@ -11,7 +11,7 @@ module.exports = app => {
     router.put("/", checkAuth, customerController.update);
   
     // Delete a User with id
-    router.delete("/:id", customerController.deactive);
+    router.delete("/:id", checkAuth, customerController.deactive);
   
     app.use("/api/customer", router);
   };

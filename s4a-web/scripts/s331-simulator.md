@@ -25,17 +25,49 @@ A zero-dependency Node.js TCP server that emulates **multiple SUTO display / dat
 ## 2. Run it
 
 ```bash
-npm run sim:s331                          # default port 502 (the app's default)
-npm run sim:s331 -- --port 1502           # unprivileged port
-node scripts/s331-simulator.mjs --host 0.0.0.0 --port 502
-npm run sim:s331:test                     # 45-check protocol selftest
+npm run sim:s331                          # default 3 S331 devices on ports 502, 503, 504
+npm run sim:s331 -- --port 1502           # unprivileged base port (1502, 1503, 1504)
+npm run sim:s331 -- --single              # only Device 1 on port 502
+npm run sim:s331 -- --port 1502 --count 6 # 6 devices on ports 1502..1507
+npm run sim:s331 -- --port 1502 --count 4 \
+  --device "type=S330,serial=88001122,name=Main-Header" \
+  --device "type=S551-P4,serial=99002233,channels=5,port=1600"
+npm run sim:s331 -- --config ./sim-fleet.json
+npm run sim:s331 -- --help                # full usage & supported device types
+npm run sim:s331:test                     # built-in protocol & CLI selftest
 ```
 
 | Option | Env | Default | Meaning |
 |---|---|---|---|
-| `--port` | `S331_PORT` | `502` | TCP listen port |
+| `-p, --port` | `S331_PORT` | `502` | Base TCP listen port |
 | `--host` | — | `0.0.0.0` | Listen address (`0.0.0.0` accepts LAN connections) |
-| `--selftest` | — | — | Run the built-in client verification and exit |
+| `-n, --count` | — | `3` | Number of simulated devices to start |
+| `--single` | — | — | Shortcut for `--count 1` (Device 1 only) |
+| `-t, --type` | — | `S331` | Default device model or hex ID (e.g. `S330`, `S551-P4`, `DP500`, `0x1064`) |
+| `--serial-start` | — | `12344321` | Starting serial number for auto-generated devices |
+| `--fw` | — | `1.80` | Default firmware version (e.g. `1.80` or `1.50`) |
+| `-d, --device` | — | — | Repeatable `key=value,...` override (`type`, `serial`, `name`, `port`, `channels`, `fw`, `hw`, `cali`) |
+| `-c, --config` | — | — | Load device fleet from a JSON config file |
+| `--selftest` | — | — | Run the built-in client & CLI verification and exit |
+| `-h, --help` | — | — | Show usage and supported device models |
+
+### Custom JSON Config Example (`--config`)
+
+```json
+{
+  "host": "0.0.0.0",
+  "basePort": 1502,
+  "count": 4,
+  "defaultType": "S331",
+  "serialStart": 20260001,
+  "devices": [
+    { "type": "S330", "serial": 88001122, "name": "Plant A S330", "channels": "full" },
+    { "type": "S551-P4", "serial": 99002233, "name": "Plant B S551", "channels": 5, "port": 1600, "fw": "1.50" }
+  ]
+}
+```
+
+When `--device` or `devices` is provided **without** `--count`, only those explicitly defined devices are started. When `--count` is larger than the explicit list, the remaining slots are auto-generated with incrementing ports and serial numbers.
 
 **About port 502.** The app's Ethernet dialog defaults to `192.168.1.100:502`. Port 502 matches that default (you only change the IP). Platform rules for ports < 1024:
 

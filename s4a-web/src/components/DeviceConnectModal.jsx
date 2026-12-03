@@ -115,6 +115,8 @@ export default function DeviceConnectModal({
   const [modbusDiscovering, setModbusDiscovering] = useState(false);
   const [modbusDiscoverStatus, setModbusDiscoverStatus] = useState('');
   const [showAutoDetectConfirm, setShowAutoDetectConfirm] = useState(false);
+  const modbusTestedRef = useRef(false);
+  const modbusConnectedRef = useRef(false);
 
   const selectedModbusChannel = selectedScalingIdx !== null ? modbusChannels[selectedScalingIdx] : null;
 
@@ -219,6 +221,9 @@ export default function DeviceConnectModal({
         : ((modbusSlaveId !== '' && !isNaN(parseInt(modbusSlaveId, 10))) ? parseInt(modbusSlaveId, 10) : 1);
 
       const targetHost = isRtu ? modbusSerialPort.trim() : modbusHost.trim();
+      if (!isRtu) {
+        modbusTestedRef.current = true;
+      }
       const res = await TauriSutoAPI.detectSutoDeviceOverModbus({
         host: targetHost,
         port,
@@ -265,7 +270,11 @@ export default function DeviceConnectModal({
   };
 
   const handleAddModbusChannel = () => {
-    const nextId = modbusChannels.length + 1;
+    const maxId = modbusChannels.reduce((max, ch) => {
+      const n = Number(ch.channel_id ?? ch.id);
+      return Number.isFinite(n) && n > max ? n : max;
+    }, 0);
+    const nextId = maxId + 1;
     const lastCh = modbusChannels[modbusChannels.length - 1];
     const nextReg = lastCh ? (lastCh.regAddr + (normalizeModbusDataType(lastCh.dataType) <= 2 ? 1 : 2)) : 0;
     setModbusChannels(prev => [
@@ -394,6 +403,9 @@ export default function DeviceConnectModal({
         ? (parseInt(modbusRtuSlaveId, 10) || 1)
         : ((modbusSlaveId !== '' && !isNaN(parseInt(modbusSlaveId, 10))) ? parseInt(modbusSlaveId, 10) : 1);
       const isSuto = Boolean(detectedSutoInfo);
+      if (!isRtu) {
+        modbusTestedRef.current = true;
+      }
 
       // If an auto-detected SUTO device is present, read live measurements via SUTO CS-Bus online command
       if (isSuto && modbusChannels.length > 0) {
@@ -516,7 +528,20 @@ export default function DeviceConnectModal({
       });
 
       if (singleDeviceMode) {
-        await TauriSutoAPI.disconnect();
+        const currentTransport = TauriSutoAPI.getActiveTransport?.();
+        const targetHost = isRtu ? null : modbusHost.trim();
+        const sameActiveModbusEndpoint =
+          !isRtu &&
+          currentTransport === 'MODBUS_TCP' &&
+          typeof TauriSutoAPI.isModbusDeviceActive === 'function' &&
+          TauriSutoAPI.isModbusDeviceActive({ host: targetHost, port, slaveId });
+        // Disconnect any previously active transport (or a different Modbus endpoint),
+        // but when nothing is connected yet (e.g. right after Test Read) or reconnecting
+        // to the same Modbus TCP endpoint, keep the healthy pooled TCP socket open so
+        // connectModbusTcp and Online View reuse it directly without reconnect refusal delays.
+        if (currentTransport && !sameActiveModbusEndpoint) {
+          await TauriSutoAPI.disconnect();
+        }
       }
 
       const conn = await TauriSutoAPI.connectModbusTcp({
@@ -533,6 +558,8 @@ export default function DeviceConnectModal({
         clearOthers: singleDeviceMode,
         channels: (devItem.sensors || []).flatMap(s => s.channels || [])
       });
+
+      modbusConnectedRef.current = true;
 
       if (typeof onConnected === 'function') {
         onConnected({
@@ -553,6 +580,8 @@ export default function DeviceConnectModal({
 
   useEffect(() => {
     if (isOpen) {
+      modbusTestedRef.current = false;
+      modbusConnectedRef.current = false;
       pausePolling();
       if (initialTab) {
         setTab(initialTab);
@@ -564,6 +593,12 @@ export default function DeviceConnectModal({
       }
       setError(null);
       return () => {
+        // If user ran Modbus TCP Test Read / Auto-Detect and closed the modal
+        // without connecting (and no transport is active), release the idle test
+        // socket so single-socket Modbus devices aren't held open.
+        if (modbusTestedRef.current && !modbusConnectedRef.current && !TauriSutoAPI.getActiveTransport?.()) {
+          TauriSutoAPI.disconnect?.().catch?.(() => {});
+        }
         resumePolling();
       };
     }

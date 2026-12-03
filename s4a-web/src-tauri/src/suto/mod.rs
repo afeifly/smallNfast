@@ -7,6 +7,7 @@ pub mod commands;
 pub mod logger;
 pub mod protocol;
 pub mod transport;
+pub mod usb_select;
 
 pub mod driver_tcp;
 pub mod driver_ble;
@@ -42,7 +43,7 @@ use tauri::{Emitter, State};
 use commands::*;
 use logger::{log_event, SutoLogEntry};
 use protocol::*;
-use transport::SutoTransport;
+use transport::{is_transport_write_error, SutoTransport};
 
 #[cfg(target_os = "windows")]
 type NativeUsb = driver_windows::WindowsUsbTransport;
@@ -370,6 +371,7 @@ pub async fn suto_disconnect(state: State<'_, SutoState>) -> Result<(), String> 
     for (_, mut dev) in tcp_map.drain() {
         let _ = dev.transport.close();
     }
+    modbus::close_all_modbus_tcp_connections();
     let mut ch_lock = state.cached_channels.lock().unwrap_or_else(|p| p.into_inner());
     ch_lock.clear();
     let mut info_lock = state.device_info.lock().unwrap_or_else(|p| p.into_inner());
@@ -433,17 +435,30 @@ pub async fn suto_get_channels(
                 Ok(p) if p.first().is_some_and(|c| *c > 0) => (p[0] as usize).min(MAX_SCAN),
                 _ => default_scan_limit,
             },
-            Err(_) => default_scan_limit,
+            Err(e) if is_transport_write_error(&e) => {
+                log_event(
+                    "WARN",
+                    "SUTO_CH",
+                    &format!("Aborting channel scan due to transport write error: {}", e),
+                    None,
+                );
+                return Err(e);
+            }
+            Err(_) => {
+                transport.drain_rx();
+                default_scan_limit
+            }
         };
-        let max_count = max_count.clamp(1, MAX_SCAN);
+        let mut max_count = max_count.clamp(1, MAX_SCAN);
         log_event("INFO", "SUTO_CH", &format!("Reported/effective max channel count: {} (is_hub={})", max_count, is_hub), None);
 
         // 2. Scan channels in batches, collecting valid descriptors keyed by id.
         let mut channels: Vec<ChannelInfo> = Vec::new();
         let mut start = 1usize;
+        let mut batch_size = BATCH;
         let mut consecutive_empty = 0usize;
         while start <= max_count {
-            let cnt = BATCH.min(max_count - start + 1);
+            let cnt = batch_size.min(max_count - start + 1);
             let mut cmd = Vec::from(prefix);
             cmd.push(start as u8);
             cmd.push(cnt as u8);
@@ -451,15 +466,35 @@ pub async fn suto_get_channels(
                 Ok(reply) => match deframe_multi_frame(&reply) {
                     Ok(deframed) => {
                         let parsed = parse_channel_settings(&deframed);
-                        if parsed.is_empty() {
+                        let mut added_new = 0usize;
+                        let all_before_start =
+                            !parsed.is_empty() && parsed.iter().all(|ch| (ch.id as usize) < start);
+                        for ch in parsed {
+                            if !channels.iter().any(|c| c.id == ch.id) {
+                                channels.push(ch);
+                                added_new += 1;
+                            }
+                        }
+
+                        if added_new == 0 {
                             consecutive_empty += 1;
+                            // Standalone sensors (e.g. S463) ignore `start` and re-send their full
+                            // channel table on every request; stop immediately once no new IDs arrive.
+                            if all_before_start || (!is_hub && !channels.is_empty()) {
+                                log_event(
+                                    "INFO",
+                                    "SUTO_CH",
+                                    &format!(
+                                        "Stopping channel scan at start={}: no new channel IDs returned (total={})",
+                                        start,
+                                        channels.len()
+                                    ),
+                                    None,
+                                );
+                                break;
+                            }
                         } else {
                             consecutive_empty = 0;
-                            for ch in parsed {
-                                if !channels.iter().any(|c| c.id == ch.id) {
-                                    channels.push(ch);
-                                }
-                            }
                         }
                     }
                     Err(e) => {
@@ -469,6 +504,58 @@ pub async fn suto_get_channels(
                 },
                 Err(e) => {
                     log_event("WARN", "SUTO_CH", &format!("Channel batch start={} failed: {}", start, e), None);
+                    if is_transport_write_error(&e) {
+                        log_event(
+                            "WARN",
+                            "SUTO_CH",
+                            "Stopping channel scan immediately after hard transport/write failure",
+                            None,
+                        );
+                        break;
+                    }
+                    transport.drain_rx();
+
+                    // On standalone sensors, if batch=5 times out at start=1, probe channel count
+                    // and try a single-channel fallback (`cnt=1`) instead of slamming batches 6/11/16.
+                    if !is_hub && start == 1 && batch_size > 1 {
+                        if let Ok(cnt_reply) = transport.write_and_read(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500) {
+                            if let Ok(deframed) = deframe_multi_frame(&cnt_reply) {
+                                if let Some(&c) = deframed.first() {
+                                    if c > 0 && (c as usize) < max_count {
+                                        max_count = c as usize;
+                                        log_event("INFO", "SUTO_CH", &format!("Fallback CMD_GET_CH_COUNT reported {} channels", max_count), None);
+                                    }
+                                }
+                            }
+                        }
+                        let mut single_cmd = Vec::from(prefix);
+                        single_cmd.push(1);
+                        single_cmd.push(1);
+                        match transport.write_and_read(&pack_packet(addr, &single_cmd), 2500) {
+                            Ok(reply1) => {
+                                if let Ok(deframed1) = deframe_multi_frame(&reply1) {
+                                    for ch in parse_channel_settings(&deframed1) {
+                                        if !channels.iter().any(|c| c.id == ch.id) {
+                                            channels.push(ch);
+                                        }
+                                    }
+                                    batch_size = 1;
+                                    start = 2;
+                                    continue;
+                                }
+                            }
+                            Err(e1) => {
+                                log_event(
+                                    "WARN",
+                                    "SUTO_CH",
+                                    &format!("Single-channel fallback at start=1 also failed ({}); stopping scan", e1),
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                    }
+
                     consecutive_empty += 1;
                 }
             }
@@ -529,17 +616,8 @@ fn poll_device_channels_values(
 ) -> Vec<MeasurementValue> {
     let mut detected_count = 0u8;
     if channels.is_empty() {
-        if let Ok(reply) = transport.write_and_read(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500) {
-            if let Ok(deframed) = deframe_multi_frame(&reply) {
-                if let Some(c) = deframed.first() {
-                    if *c > 0 && *c <= 128 {
-                        detected_count = *c;
-                    }
-                }
-            }
-        }
-        if detected_count == 0 {
-            if let Ok(reply) = transport.write_and_read(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500) {
+        match transport.write_and_read(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500) {
+            Ok(reply) => {
                 if let Ok(deframed) = deframe_multi_frame(&reply) {
                     if let Some(c) = deframed.first() {
                         if *c > 0 && *c <= 128 {
@@ -547,6 +625,29 @@ fn poll_device_channels_values(
                         }
                     }
                 }
+            }
+            Err(e) if is_transport_write_error(&e) => {
+                log_event("WARN", "SUTO_VAL", &format!("Aborting value poll on write error: {}", e), None);
+                return Vec::new();
+            }
+            Err(_) => {}
+        }
+        if detected_count == 0 {
+            match transport.write_and_read(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500) {
+                Ok(reply) => {
+                    if let Ok(deframed) = deframe_multi_frame(&reply) {
+                        if let Some(c) = deframed.first() {
+                            if *c > 0 && *c <= 128 {
+                                detected_count = *c;
+                            }
+                        }
+                    }
+                }
+                Err(e) if is_transport_write_error(&e) => {
+                    log_event("WARN", "SUTO_VAL", &format!("Aborting value poll on write error: {}", e), None);
+                    return Vec::new();
+                }
+                Err(_) => {}
             }
         }
     }
@@ -613,6 +714,10 @@ fn poll_device_channels_values(
                         &format!("Poll failed for channel range {}..={}: {}", s, s + count - 1, e),
                         None,
                     );
+                    if is_transport_write_error(&e) {
+                        return vals;
+                    }
+                    transport.drain_rx();
                 }
             }
 
@@ -925,10 +1030,51 @@ fn format_unix_time_str(sec: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day, hours, mins, secs)
 }
 
+/// Check if the currently connected device is a standalone flow meter (S403/S423,
+/// S461/S463, S418/S415/S419, S401, S120) so hub/display-only commands are skipped.
+fn active_standalone_flow_meter_info(state: &SutoState) -> Option<(u16, Option<String>)> {
+    let dev_id = state
+        .device_info
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|d| d.identification))
+        .unwrap_or(0);
+    let sys_name = state
+        .system_info
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|s| s.device_name.clone()));
+    let transport_hint = state
+        .transport
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|t| t.device_hint()));
+
+    let hint = sys_name.or(transport_hint);
+    if is_standalone_flow_meter(dev_id, hint.as_deref()) {
+        Some((dev_id, hint))
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn suto_get_logger_files(
     state: State<'_, SutoState>,
 ) -> Result<Vec<LoggerFileInfo>, String> {
+    if let Some((dev_id, hint)) = active_standalone_flow_meter_info(&state) {
+        log_event(
+            "INFO",
+            "SUTO_LOGGER",
+            &format!(
+                "Skipping hub logger file list (0x03/0xFF) for standalone flow meter (id=0x{:04X}, hint={:?})",
+                dev_id, hint
+            ),
+            None,
+        );
+        return Ok(Vec::new());
+    }
+
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
 
     log_event("INFO", "SUTO_LOGGER", "Querying device recorded logger files...", None);
@@ -950,6 +1096,10 @@ pub async fn suto_get_logger_files(
             }
             Err(e) => {
                 log_event("WARN", "SUTO_LOGGER", &format!("Request access code warning: {}", e), None);
+                if is_transport_write_error(&e) {
+                    return Err(e);
+                }
+                transport.drain_rx();
                 [0, 0]
             }
         }
@@ -973,7 +1123,14 @@ pub async fn suto_get_logger_files(
                     0
                 }
             }
-            Err(_) => 0,
+            Err(e) if is_transport_write_error(&e) => {
+                log_event("WARN", "SUTO_LOGGER", &format!("Aborting logger file count on write error: {}", e), None);
+                return Err(e);
+            }
+            Err(_) => {
+                transport.drain_rx();
+                0
+            }
         }
     };
 
@@ -2411,6 +2568,19 @@ pub async fn suto_read_s418_log(
 pub async fn suto_get_screenshots(
     state: State<'_, SutoState>,
 ) -> Result<Vec<ScreenshotEntry>, String> {
+    if let Some((dev_id, hint)) = active_standalone_flow_meter_info(&state) {
+        log_event(
+            "INFO",
+            "SUTO_SCREENSHOT",
+            &format!(
+                "Skipping Color Display screenshot query (0x09/0x08/0x0D) for standalone flow meter (id=0x{:04X}, hint={:?})",
+                dev_id, hint
+            ),
+            None,
+        );
+        return Ok(Vec::new());
+    }
+
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
 
     log_event("INFO", "SUTO_SCREENSHOT", "Querying device screenshot count (0x09/0x08/0x0D)...", None);
@@ -2608,6 +2778,19 @@ pub fn suto_log_client_event(level: String, tag: String, message: String) -> Res
 pub async fn suto_get_600_csd_files(
     state: State<'_, SutoState>,
 ) -> Result<Vec<S600CsdEntry>, String> {
+    if let Some((dev_id, hint)) = active_standalone_flow_meter_info(&state) {
+        log_event(
+            "INFO",
+            "SUTO_S600",
+            &format!(
+                "Skipping S600 CSD file query for standalone flow meter (id=0x{:04X}, hint={:?})",
+                dev_id, hint
+            ),
+            None,
+        );
+        return Ok(Vec::new());
+    }
+
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
     log_event("INFO", "SUTO_S600", "Querying S600 CSD sessions for report generation...", None);
 
@@ -2627,7 +2810,14 @@ pub async fn suto_get_600_csd_files(
                     0
                 }
             }
-            Err(_) => 0,
+            Err(e) if is_transport_write_error(&e) => {
+                log_event("WARN", "SUTO_LOGGER", &format!("Aborting logger file count on write error: {}", e), None);
+                return Err(e);
+            }
+            Err(_) => {
+                transport.drain_rx();
+                0
+            }
         }
     };
 

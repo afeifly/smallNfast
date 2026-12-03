@@ -6,18 +6,23 @@
 
 use super::logger::log_event;
 use super::transport::SutoTransport;
+use super::usb_select::{
+    pick_preferred_bulk_in, pick_preferred_bulk_out, select_suto_bulk_interface, UsbBulkCandidate,
+    SUTO_DEFAULT_BULK_IN, SUTO_LEGACY_BULK_OUT,
+};
 use rusb::{Device, DeviceDescriptor, DeviceHandle, Direction, GlobalContext, TransferType};
 use std::time::Duration;
 
 pub const SUTO_VID: u16 = 0x16C0;
-pub const DEFAULT_BULK_OUT: u8 = 0x03;
-pub const DEFAULT_BULK_IN: u8 = 0x81;
+pub const DEFAULT_BULK_OUT: u8 = SUTO_LEGACY_BULK_OUT;
+pub const DEFAULT_BULK_IN: u8 = SUTO_DEFAULT_BULK_IN;
 
 pub struct MacUsbTransport {
     handle: Option<DeviceHandle<GlobalContext>>,
     interface_num: u8,
     ep_out: u8,
     ep_in: u8,
+    product_name: Option<String>,
     is_open: bool,
 }
 
@@ -28,6 +33,7 @@ impl MacUsbTransport {
             interface_num: 0,
             ep_out: DEFAULT_BULK_OUT,
             ep_in: DEFAULT_BULK_IN,
+            product_name: None,
             is_open: false,
         }
     }
@@ -91,22 +97,36 @@ impl MacUsbTransport {
         let mut target_device: Option<Device<GlobalContext>> = None;
         let mut target_desc: Option<DeviceDescriptor> = None;
 
-        // 1. Search for device
-        for dev in devices.iter() {
-            if let Ok(desc) = dev.device_descriptor() {
-                let matches_path = if let Some(p) = path {
-                    let id_str = format!("VID:0x{:04X}", desc.vendor_id());
-                    let id_str_lower = format!("vid:0x{:04x}", desc.vendor_id());
+        // 1. Search for device (prefer exact Bus/Device match when provided)
+        if let Some(p) = path {
+            for dev in devices.iter() {
+                if let Ok(desc) = dev.device_descriptor() {
                     let bus_str = format!("Bus {:03} Device {:03}", dev.bus_number(), dev.address());
-                    p.contains(&id_str) || p.contains(&id_str_lower) || p.contains(&bus_str)
-                } else {
-                    false
-                };
+                    if p.contains(&bus_str) {
+                        target_device = Some(dev);
+                        target_desc = Some(desc);
+                        break;
+                    }
+                }
+            }
+        }
 
-                if matches_path || (path.is_none() && desc.vendor_id() == SUTO_VID) {
-                    target_device = Some(dev);
-                    target_desc = Some(desc);
-                    break;
+        if target_device.is_none() {
+            for dev in devices.iter() {
+                if let Ok(desc) = dev.device_descriptor() {
+                    let matches_path = if let Some(p) = path {
+                        let id_str = format!("VID:0x{:04X}", desc.vendor_id());
+                        let id_str_lower = format!("vid:0x{:04x}", desc.vendor_id());
+                        p.contains(&id_str) || p.contains(&id_str_lower)
+                    } else {
+                        false
+                    };
+
+                    if matches_path || (path.is_none() && desc.vendor_id() == SUTO_VID) {
+                        target_device = Some(dev);
+                        target_desc = Some(desc);
+                        break;
+                    }
                 }
             }
         }
@@ -160,58 +180,79 @@ impl MacUsbTransport {
         );
 
         let handle = dev.open().map_err(|e| format!("Failed to open USB device: {:?}. Please check permissions.", e))?;
+        let product_name = handle
+            .read_product_string_ascii(&desc)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref pname) = product_name {
+            log_event("INFO", "USB_OPEN", &format!("USB product string: '{}'", pname), None);
+        }
 
         // 2. Locate configuration and interface with Bulk IN and Bulk OUT endpoints
         let config_desc = dev.active_config_descriptor()
             .or_else(|_| dev.config_descriptor(0))
             .map_err(|e| format!("Failed to read USB config descriptor: {:?}", e))?;
 
-        let mut selected_iface: Option<u8> = None;
-        let mut selected_ep_out = DEFAULT_BULK_OUT;
-        let mut selected_ep_in = DEFAULT_BULK_IN;
-        let mut found_exact_endpoints = false;
+        let mut candidates: Vec<UsbBulkCandidate> = Vec::new();
 
         for iface in config_desc.interfaces() {
             for iface_desc in iface.descriptors() {
-                let mut has_bulk_in: Option<u8> = None;
-                let mut has_bulk_out: Option<u8> = None;
+                let mut bulk_ins: Vec<u8> = Vec::new();
+                let mut bulk_outs: Vec<u8> = Vec::new();
+                let mut ep_summary: Vec<String> = Vec::new();
 
                 for ep in iface_desc.endpoint_descriptors() {
+                    ep_summary.push(format!(
+                        "0x{:02X}({:?}/{:?})",
+                        ep.address(),
+                        ep.direction(),
+                        ep.transfer_type()
+                    ));
                     if ep.transfer_type() == TransferType::Bulk {
-                        if ep.direction() == Direction::In {
-                            if ep.address() == DEFAULT_BULK_IN {
-                                has_bulk_in = Some(ep.address());
-                            } else if has_bulk_in.is_none() {
-                                has_bulk_in = Some(ep.address());
-                            }
-                        } else if ep.direction() == Direction::Out {
-                            if ep.address() == DEFAULT_BULK_OUT {
-                                has_bulk_out = Some(ep.address());
-                            } else if has_bulk_out.is_none() {
-                                has_bulk_out = Some(ep.address());
-                            }
+                        match ep.direction() {
+                            Direction::In => bulk_ins.push(ep.address()),
+                            Direction::Out => bulk_outs.push(ep.address()),
                         }
                     }
                 }
 
-                if let (Some(ep_i), Some(ep_o)) = (has_bulk_in, has_bulk_out) {
-                    selected_iface = Some(iface_desc.interface_number());
-                    selected_ep_in = ep_i;
-                    selected_ep_out = ep_o;
-                    if ep_i == DEFAULT_BULK_IN && ep_o == DEFAULT_BULK_OUT {
-                        found_exact_endpoints = true;
-                        break;
-                    }
+                log_event(
+                    "INFO",
+                    "USB_OPEN",
+                    &format!(
+                        "Interface {} alt {} class=0x{:02X} sub=0x{:02X} proto=0x{:02X} endpoints=[{}]",
+                        iface_desc.interface_number(),
+                        iface_desc.setting_number(),
+                        iface_desc.class_code(),
+                        iface_desc.sub_class_code(),
+                        iface_desc.protocol_code(),
+                        ep_summary.join(", ")
+                    ),
+                    None,
+                );
+
+                if let (Some(ep_i), Some(ep_o)) = (
+                    pick_preferred_bulk_in(&bulk_ins),
+                    pick_preferred_bulk_out(&bulk_outs),
+                ) {
+                    candidates.push(UsbBulkCandidate {
+                        interface_number: iface_desc.interface_number(),
+                        alternate_setting: iface_desc.setting_number(),
+                        interface_class: iface_desc.class_code(),
+                        ep_in: ep_i,
+                        ep_out: ep_o,
+                    });
                 }
-            }
-            if found_exact_endpoints {
-                break;
             }
         }
 
-        let iface_num = selected_iface.ok_or_else(|| {
+        let chosen = select_suto_bulk_interface(&candidates).ok_or_else(|| {
             "Could not find valid Bulk IN/OUT endpoints on USB device.".to_string()
         })?;
+        let iface_num = chosen.interface_number;
+        let selected_ep_in = chosen.ep_in;
+        let selected_ep_out = chosen.ep_out;
 
         // 3. Detach kernel driver if active on macOS
         if let Ok(active) = handle.kernel_driver_active(iface_num) {
@@ -225,10 +266,18 @@ impl MacUsbTransport {
         handle.claim_interface(iface_num)
             .map_err(|e| format!("Failed to claim USB interface {}: {:?}", iface_num, e))?;
 
+        if chosen.alternate_setting != 0 {
+            handle.set_alternate_setting(iface_num, chosen.alternate_setting)
+                .map_err(|e| format!("Failed to set alt setting {} on USB interface {}: {:?}", chosen.alternate_setting, iface_num, e))?;
+        }
+
         log_event(
             "INFO",
             "USB_OPEN",
-            &format!("Successfully claimed USB interface {} (IN=0x{:02X}, OUT=0x{:02X})", iface_num, selected_ep_in, selected_ep_out),
+            &format!(
+                "Successfully claimed USB interface {} (class=0x{:02X}, IN=0x{:02X}, OUT=0x{:02X})",
+                iface_num, chosen.interface_class, selected_ep_in, selected_ep_out
+            ),
             None,
         );
 
@@ -236,6 +285,7 @@ impl MacUsbTransport {
         self.interface_num = iface_num;
         self.ep_out = selected_ep_out;
         self.ep_in = selected_ep_in;
+        self.product_name = product_name;
         self.is_open = true;
 
         Ok(())
@@ -247,13 +297,17 @@ impl SutoTransport for MacUsbTransport {
         self.is_open && self.handle.is_some()
     }
 
+    fn device_hint(&self) -> Option<String> {
+        self.product_name.clone()
+    }
+
     fn write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize, String> {
         let handle = self.handle.as_mut().ok_or("USB handle not open")?;
         let timeout = Duration::from_millis(timeout_ms as u64);
 
         match handle.write_bulk(self.ep_out, data, timeout) {
             Ok(n) => Ok(n),
-            Err(rusb::Error::Timeout) => Ok(0),
+            Err(rusb::Error::Timeout) => Err(format!("macOS USB bulk write timeout ({}ms)", timeout_ms)),
             Err(e) => Err(format!("macOS USB bulk write error: {:?}", e)),
         }
     }

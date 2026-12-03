@@ -3,15 +3,203 @@
 //! Provides Modbus protocol framing, CRC-16 computation, and register reading
 //! over TCP socket (Port 502 / gateway) or serial RTU.
 //! Conforms to legacy Java core (MathUtil, ModbusCommands, ModbusUtil, CSModbusProtocolAdapter).
+//!
+//! Uses a per-endpoint (`host:port`) persistent TCP connection pool serialized by a
+//! per-endpoint mutex so single-socket embedded Modbus TCP devices (e.g. S421) never
+//! receive concurrent connections or rapid open/close `Connection refused` storms.
 
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use super::logger::log_event;
 
 static MODBUS_TRANS_ID: AtomicU16 = AtomicU16::new(1);
+
+const MODBUS_TCP_IDLE_TTL: Duration = Duration::from_secs(45);
+const CONNECT_REFUSED_BACKOFF_MS: [u64; 3] = [150, 300, 500];
+
+struct PooledTcpConn {
+    stream: TcpStream,
+    last_used: Instant,
+}
+
+static MODBUS_TCP_POOL: LazyLock<Mutex<HashMap<String, Arc<Mutex<Option<PooledTcpConn>>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn get_endpoint_lock(key: &str) -> Arc<Mutex<Option<PooledTcpConn>>> {
+    let mut map = MODBUS_TCP_POOL.lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
+
+/// Close and clear all cached persistent Modbus TCP connections (called on disconnect).
+pub fn close_all_modbus_tcp_connections() {
+    let entries: Vec<Arc<Mutex<Option<PooledTcpConn>>>> = {
+        let mut map = MODBUS_TCP_POOL.lock().unwrap_or_else(|p| p.into_inner());
+        map.drain().map(|(_, v)| v).collect()
+    };
+    for slot_arc in entries {
+        if let Ok(mut slot) = slot_arc.lock() {
+            *slot = None;
+        }
+    }
+}
+
+enum TcpExchangeError {
+    /// Socket/framing error (broken pipe, EOF, reset, timeout, mismatched trans_id):
+    /// evict the cached socket and, if it was a reused socket, reconnect & retry once.
+    Transport(String),
+    /// Clean Modbus protocol error (e.g. Modbus Exception 0x83): TCP stream is still
+    /// healthy and synchronized, so keep it pooled and return the error directly.
+    Protocol(String),
+}
+
+fn resolve_first_addr(addr_str: &str) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("Invalid host/port '{}': {}", addr_str, e))?
+        .collect();
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Unable to resolve address: {}", addr_str))
+}
+
+fn connect_modbus_tcp_with_retry(
+    sock_addr: &SocketAddr,
+    addr_str: &str,
+    label: &str,
+    timeout_ms: u64,
+) -> Result<TcpStream, String> {
+    let connect_timeout = Duration::from_millis(timeout_ms.clamp(500, 3000));
+    let mut attempt = 0usize;
+    loop {
+        match TcpStream::connect_timeout(sock_addr, connect_timeout) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused && attempt < CONNECT_REFUSED_BACKOFF_MS.len() => {
+                let delay = CONNECT_REFUSED_BACKOFF_MS[attempt];
+                log_event(
+                    "DEBUG",
+                    "MODBUS_CONN",
+                    &format!(
+                        "{} {} refused connection (attempt {}/{}), retrying in {}ms...",
+                        label,
+                        addr_str,
+                        attempt + 1,
+                        CONNECT_REFUSED_BACKOFF_MS.len() + 1,
+                        delay
+                    ),
+                    None,
+                );
+                std::thread::sleep(Duration::from_millis(delay));
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(format!("Failed to connect to {} {}: {}", label, addr_str, e));
+            }
+        }
+    }
+}
+
+fn configure_stream_timeouts(stream: &TcpStream, timeout_ms: u64) -> Result<(), String> {
+    let read_timeout = Duration::from_millis(timeout_ms.max(1000));
+    stream.set_read_timeout(Some(read_timeout)).map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(1500)))
+        .map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    Ok(())
+}
+
+/// Execute a Modbus TCP/gateway transaction over a persistent per-endpoint socket.
+///
+/// - Serializes concurrent requests to the same `host:port` (safe for single-socket sensors like S421).
+/// - Reuses an open TCP socket across consecutive channel reads.
+/// - Transparently reconnects and retries once if a cached socket was closed by the device.
+fn with_pooled_tcp_exchange<F>(
+    host: &str,
+    port: u16,
+    label: &str,
+    timeout_ms: u64,
+    mut op: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&mut TcpStream) -> Result<Vec<u8>, TcpExchangeError>,
+{
+    let addr_str = format!("{}:{}", host, port);
+    let sock_addr = resolve_first_addr(&addr_str)?;
+    let slot_arc = get_endpoint_lock(&addr_str);
+    let mut slot = slot_arc.lock().unwrap_or_else(|p| p.into_inner());
+
+    // Evict expired idle connection before reuse
+    if let Some(ref conn) = *slot {
+        if conn.last_used.elapsed() > MODBUS_TCP_IDLE_TTL {
+            *slot = None;
+        }
+    }
+
+    // Attempt 1: reuse cached connection if available
+    if let Some(mut conn) = slot.take() {
+        if configure_stream_timeouts(&conn.stream, timeout_ms).is_ok() {
+            match op(&mut conn.stream) {
+                Ok(data) => {
+                    conn.last_used = Instant::now();
+                    *slot = Some(conn);
+                    return Ok(data);
+                }
+                Err(TcpExchangeError::Protocol(msg)) => {
+                    conn.last_used = Instant::now();
+                    *slot = Some(conn);
+                    return Err(msg);
+                }
+                Err(TcpExchangeError::Transport(msg)) => {
+                    log_event(
+                        "DEBUG",
+                        "MODBUS_CONN",
+                        &format!(
+                            "Cached {} socket to {} closed/stale ({}); reconnecting...",
+                            label, addr_str, msg
+                        ),
+                        None,
+                    );
+                    drop(conn);
+                    // Brief pause so single-socket devices finish TCP teardown before reconnect
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        }
+    }
+
+    // Attempt 2: fresh connection (with backoff retry on ConnectionRefused)
+    let mut stream = connect_modbus_tcp_with_retry(&sock_addr, &addr_str, label, timeout_ms)?;
+    configure_stream_timeouts(&stream, timeout_ms)?;
+
+    match op(&mut stream) {
+        Ok(data) => {
+            *slot = Some(PooledTcpConn {
+                stream,
+                last_used: Instant::now(),
+            });
+            Ok(data)
+        }
+        Err(TcpExchangeError::Protocol(msg)) => {
+            *slot = Some(PooledTcpConn {
+                stream,
+                last_used: Instant::now(),
+            });
+            Err(msg)
+        }
+        Err(TcpExchangeError::Transport(msg)) => Err(msg),
+    }
+}
 
 fn next_trans_id() -> u16 {
     let mut id = MODBUS_TRANS_ID.fetch_add(1, Ordering::SeqCst);
@@ -80,7 +268,8 @@ pub fn format_modbus_exception(code: u8) -> &'static str {
     }
 }
 
-/// Connect to a Modbus TCP device, execute Read Registers (FC 03 / 04), and return the data bytes
+/// Connect to a Modbus TCP device (reusing a persistent per-endpoint socket),
+/// execute Read Registers (FC 03 / 04), and return the data bytes.
 pub fn read_modbus_tcp_registers(
     host: &str,
     port: u16,
@@ -91,94 +280,124 @@ pub fn read_modbus_tcp_registers(
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let addr_str = format!("{}:{}", host, port);
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("Invalid host/port '{}': {}", addr_str, e))?
-        .collect();
 
-    if addrs.is_empty() {
-        return Err(format!("Unable to resolve address: {}", addr_str));
-    }
+    with_pooled_tcp_exchange(host, port, "Modbus TCP", timeout_ms, |stream| {
+        let trans_id = next_trans_id();
+        // Build Modbus TCP request (12 bytes)
+        let mut req = [0u8; 12];
+        req[0] = (trans_id >> 8) as u8;
+        req[1] = trans_id as u8;
+        req[2] = 0; // Protocol ID
+        req[3] = 0;
+        req[4] = 0; // Length = 6
+        req[5] = 6;
+        req[6] = slave_id;
+        req[7] = func_code;
+        req[8] = (reg_addr >> 8) as u8;
+        req[9] = reg_addr as u8;
+        req[10] = (reg_count >> 8) as u8;
+        req[11] = reg_count as u8;
 
-    let mut stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms.min(3000)))
-        .map_err(|e| format!("Failed to connect to Modbus TCP {}: {}", addr_str, e))?;
+        log_event(
+            "DEBUG",
+            "MODBUS_TX",
+            &format!(
+                "Modbus TCP TX to {}: trans_id={}, unit={}, fc={}, addr={}, cnt={}",
+                addr_str, trans_id, slave_id, func_code, reg_addr, reg_count
+            ),
+            Some(&req),
+        );
 
-    let timeout = Duration::from_millis(timeout_ms.max(1000));
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500))).map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
+        stream
+            .write_all(&req)
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus TCP write error: {}", e)))?;
+        stream
+            .flush()
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus TCP flush error: {}", e)))?;
 
-    let trans_id = next_trans_id();
-    // Build Modbus TCP request (12 bytes)
-    let mut req = [0u8; 12];
-    req[0] = (trans_id >> 8) as u8;
-    req[1] = trans_id as u8;
-    req[2] = 0; // Protocol ID
-    req[3] = 0;
-    req[4] = 0; // Length = 6
-    req[5] = 6;
-    req[6] = slave_id;
-    req[7] = func_code;
-    req[8] = (reg_addr >> 8) as u8;
-    req[9] = reg_addr as u8;
-    req[10] = (reg_count >> 8) as u8;
-    req[11] = reg_count as u8;
+        // Read MBAP header: 6 bytes
+        let mut mbap = [0u8; 6];
+        stream
+            .read_exact(&mut mbap)
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus TCP read MBAP error: {}", e)))?;
 
-    log_event(
-        "DEBUG",
-        "MODBUS_TX",
-        &format!("Modbus TCP TX to {}: trans_id={}, unit={}, fc={}, addr={}, cnt={}", addr_str, trans_id, slave_id, func_code, reg_addr, reg_count),
-        Some(&req),
-    );
+        let rx_trans_id = u16::from_be_bytes([mbap[0], mbap[1]]);
+        let remaining_len = u16::from_be_bytes([mbap[4], mbap[5]]) as usize;
 
-    stream.write_all(&req).map_err(|e| format!("Modbus TCP write error: {}", e))?;
-    stream.flush().map_err(|e| format!("Modbus TCP flush error: {}", e))?;
+        if remaining_len < 2 || remaining_len > 300 {
+            return Err(TcpExchangeError::Transport(format!(
+                "Invalid Modbus TCP length in response: {}",
+                remaining_len
+            )));
+        }
 
-    // Read MBAP header: 6 bytes
-    let mut mbap = [0u8; 6];
-    stream.read_exact(&mut mbap).map_err(|e| format!("Modbus TCP read MBAP error: {}", e))?;
+        let mut pdu = vec![0u8; remaining_len];
+        stream
+            .read_exact(&mut pdu)
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus TCP read PDU error: {}", e)))?;
 
-    let rx_trans_id = u16::from_be_bytes([mbap[0], mbap[1]]);
-    let remaining_len = u16::from_be_bytes([mbap[4], mbap[5]]) as usize;
+        log_event(
+            "DEBUG",
+            "MODBUS_RX",
+            &format!(
+                "Modbus TCP RX from {}: trans_id={}, pdu_len={}",
+                addr_str, rx_trans_id, remaining_len
+            ),
+            Some(&pdu),
+        );
 
-    if remaining_len < 2 || remaining_len > 300 {
-        return Err(format!("Invalid Modbus TCP length in response: {}", remaining_len));
-    }
+        if rx_trans_id != trans_id {
+            return Err(TcpExchangeError::Transport(format!(
+                "Modbus TCP transaction ID mismatch: expected {}, got {}",
+                trans_id, rx_trans_id
+            )));
+        }
 
-    let mut pdu = vec![0u8; remaining_len];
-    stream.read_exact(&mut pdu).map_err(|e| format!("Modbus TCP read PDU error: {}", e))?;
+        let rx_unit = pdu[0];
+        if slave_id != 0 && slave_id != 255 && rx_unit != 0 && rx_unit != 255 && rx_unit != slave_id {
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus Unit ID mismatch: expected {}, got {}",
+                slave_id, rx_unit
+            )));
+        }
+        let rx_fc = pdu[1];
 
-    log_event(
-        "DEBUG",
-        "MODBUS_RX",
-        &format!("Modbus TCP RX from {}: trans_id={}, pdu_len={}", addr_str, rx_trans_id, remaining_len),
-        Some(&pdu),
-    );
+        if (rx_fc & 0x80) != 0 {
+            let ex_code = if pdu.len() > 2 { pdu[2] } else { 0 };
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus Exception (0x{:02X}): {}",
+                rx_fc,
+                format_modbus_exception(ex_code)
+            )));
+        }
 
-    let rx_unit = pdu[0];
-    if slave_id != 0 && slave_id != 255 && rx_unit != 0 && rx_unit != 255 && rx_unit != slave_id {
-        return Err(format!("Modbus Unit ID mismatch: expected {}, got {}", slave_id, rx_unit));
-    }
-    let rx_fc = pdu[1];
+        if rx_fc != func_code {
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus Function Code mismatch: expected {}, got {}",
+                func_code, rx_fc
+            )));
+        }
 
-    if (rx_fc & 0x80) != 0 {
-        let ex_code = if pdu.len() > 2 { pdu[2] } else { 0 };
-        return Err(format!("Modbus Exception (0x{:02X}): {}", rx_fc, format_modbus_exception(ex_code)));
-    }
+        if pdu.len() < 3 {
+            return Err(TcpExchangeError::Transport(
+                "Incomplete Modbus TCP response header".into(),
+            ));
+        }
 
-    if rx_fc != func_code {
-        return Err(format!("Modbus Function Code mismatch: expected {}, got {}", func_code, rx_fc));
-    }
+        let byte_count = pdu[2] as usize;
+        if pdu.len() < 3 + byte_count {
+            return Err(TcpExchangeError::Transport(format!(
+                "Incomplete Modbus TCP register payload: expected {} bytes, got {}",
+                byte_count,
+                pdu.len() - 3
+            )));
+        }
 
-    let byte_count = pdu[2] as usize;
-    if pdu.len() < 3 + byte_count {
-        return Err(format!("Incomplete Modbus TCP register payload: expected {} bytes, got {}", byte_count, pdu.len() - 3));
-    }
-
-    Ok(pdu[3..3 + byte_count].to_vec())
+        Ok(pdu[3..3 + byte_count].to_vec())
+    })
 }
 
-/// Connect to a Modbus RTU device over TCP gateway (or raw serial)
+/// Connect to a Modbus RTU device over TCP gateway (reusing persistent socket)
 pub fn read_modbus_rtu_registers(
     host: &str,
     port: u16,
@@ -188,24 +407,6 @@ pub fn read_modbus_rtu_registers(
     reg_count: u16,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
-    let addr_str = format!("{}:{}", host, port);
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("Invalid host/port '{}': {}", addr_str, e))?
-        .collect();
-
-    if addrs.is_empty() {
-        return Err(format!("Unable to resolve address: {}", addr_str));
-    }
-
-    let mut stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms.min(3000)))
-        .map_err(|e| format!("Failed to connect to Modbus RTU gateway {}: {}", addr_str, e))?;
-
-    let timeout = Duration::from_millis(timeout_ms.max(1000));
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500))).map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
-
     // Build Modbus RTU request (8 bytes)
     let mut req = [0u8; 8];
     req[0] = slave_id;
@@ -218,50 +419,82 @@ pub fn read_modbus_rtu_registers(
     req[6] = crc_lo;
     req[7] = crc_hi;
 
-    stream.write_all(&req).map_err(|e| format!("Modbus RTU write error: {}", e))?;
-    stream.flush().map_err(|e| format!("Modbus RTU flush error: {}", e))?;
-
     let expected_data_len = (reg_count as usize) * 2;
     let expected_total_len = 3 + expected_data_len + 2; // slave + fc + count + data + 2 crc
 
-    let mut buf = vec![0u8; expected_total_len.max(5)];
-    let mut total_read = 0;
-    let start = std::time::Instant::now();
-    let read_limit = Duration::from_millis(timeout_ms.max(1200));
+    with_pooled_tcp_exchange(host, port, "Modbus RTU gateway", timeout_ms, |stream| {
+        stream
+            .write_all(&req)
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus RTU write error: {}", e)))?;
+        stream
+            .flush()
+            .map_err(|e| TcpExchangeError::Transport(format!("Modbus RTU flush error: {}", e)))?;
 
-    while total_read < buf.len() && start.elapsed() < read_limit {
-        match stream.read(&mut buf[total_read..]) {
-            Ok(0) => break,
-            Ok(n) => total_read += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
+        let mut buf = vec![0u8; expected_total_len.max(5)];
+        let mut total_read = 0;
+        let start = Instant::now();
+        let read_limit = Duration::from_millis(timeout_ms.max(1200));
+
+        while total_read < buf.len() && start.elapsed() < read_limit {
+            match stream.read(&mut buf[total_read..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_read += n;
+                    // Exception response is 5 bytes
+                    if total_read >= 5 && (buf[1] & 0x80) != 0 {
+                        break;
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(TcpExchangeError::Transport(format!(
+                        "Modbus RTU read error: {}",
+                        e
+                    )));
+                }
             }
-            Err(e) => return Err(format!("Modbus RTU read error: {}", e)),
         }
-    }
 
-    if total_read < 5 {
-        return Err(format!("Modbus RTU response too short ({} bytes)", total_read));
-    }
+        if total_read < 5 {
+            return Err(TcpExchangeError::Transport(format!(
+                "Modbus RTU response too short ({} bytes)",
+                total_read
+            )));
+        }
 
-    let resp = &buf[..total_read];
-    let (calc_lo, calc_hi) = calculate_crc16(&resp[..resp.len() - 2]);
-    if calc_lo != resp[resp.len() - 2] || calc_hi != resp[resp.len() - 1] {
-        return Err("Modbus RTU CRC verification failed".to_string());
-    }
+        let resp = &buf[..total_read];
+        let (calc_lo, calc_hi) = calculate_crc16(&resp[..resp.len() - 2]);
+        if calc_lo != resp[resp.len() - 2] || calc_hi != resp[resp.len() - 1] {
+            return Err(TcpExchangeError::Transport(
+                "Modbus RTU CRC verification failed".to_string(),
+            ));
+        }
 
-    let rx_fc = resp[1];
-    if (rx_fc & 0x80) != 0 {
-        let ex_code = resp[2];
-        return Err(format!("Modbus RTU Exception (0x{:02X}): {}", rx_fc, format_modbus_exception(ex_code)));
-    }
+        let rx_fc = resp[1];
+        if (rx_fc & 0x80) != 0 {
+            let ex_code = resp[2];
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus RTU Exception (0x{:02X}): {}",
+                rx_fc,
+                format_modbus_exception(ex_code)
+            )));
+        }
 
-    let byte_count = resp[2] as usize;
-    if resp.len() < 3 + byte_count + 2 {
-        return Err(format!("Incomplete Modbus RTU response: expected {} bytes, got {}", byte_count, resp.len() - 5));
-    }
+        let byte_count = resp[2] as usize;
+        if resp.len() < 3 + byte_count + 2 {
+            return Err(TcpExchangeError::Transport(format!(
+                "Incomplete Modbus RTU response: expected {} bytes, got {}",
+                byte_count,
+                resp.len() - 5
+            )));
+        }
 
-    Ok(resp[3..3 + byte_count].to_vec())
+        Ok(resp[3..3 + byte_count].to_vec())
+    })
 }
 
 #[tauri::command]
@@ -276,11 +509,16 @@ pub async fn suto_read_modbus_registers(
     timeout_ms: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let t_ms = timeout_ms.unwrap_or(2500);
-    if is_rtu.unwrap_or(false) {
-        read_modbus_rtu_registers(&host, port, slave_id, func_code, reg_addr, reg_count, t_ms)
-    } else {
-        read_modbus_tcp_registers(&host, port, slave_id, func_code, reg_addr, reg_count, t_ms)
-    }
+    let rtu = is_rtu.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        if rtu {
+            read_modbus_rtu_registers(&host, port, slave_id, func_code, reg_addr, reg_count, t_ms)
+        } else {
+            read_modbus_tcp_registers(&host, port, slave_id, func_code, reg_addr, reg_count, t_ms)
+        }
+    })
+    .await
+    .map_err(|e| format!("Modbus register read task error: {}", e))?
 }
 
 pub fn calculate_csbus_checksum(data: &[u8]) -> u8 {
@@ -334,30 +572,13 @@ pub fn exchange_cs_modbus_tcp(
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let addr_str = format!("{}:{}", host, port);
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("Invalid host/port '{}': {}", addr_str, e))?
-        .collect();
-
-    if addrs.is_empty() {
-        return Err(format!("Unable to resolve address: {}", addr_str));
-    }
-
-    let mut stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms.min(3000)))
-        .map_err(|e| format!("Failed to connect to Modbus TCP {}: {}", addr_str, e))?;
-
-    let timeout = Duration::from_millis(timeout_ms.max(1000));
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500))).map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
-
-    let trans_id = next_trans_id();
 
     // Frame command payload into SUTO CS-Bus packet: [device_addr, total_len, cmd..., checksum, 0x00]
     let cs_pkg = if cs_packet.len() >= 5
         && cs_packet[1] as usize == cs_packet.len()
         && cs_packet[cs_packet.len() - 1] == 0x00
-        && calculate_csbus_checksum(&cs_packet[..cs_packet.len() - 2]) == cs_packet[cs_packet.len() - 2]
+        && calculate_csbus_checksum(&cs_packet[..cs_packet.len() - 2])
+            == cs_packet[cs_packet.len() - 2]
     {
         cs_packet.to_vec()
     } else {
@@ -367,65 +588,102 @@ pub fn exchange_cs_modbus_tcp(
     let cs_len = cs_pkg.len();
     let pdu_len = 3 + cs_len; // unit_id (1) + fc (1) + len (1) + cs_payload
 
-    let mut req = Vec::with_capacity(6 + pdu_len);
-    req.push((trans_id >> 8) as u8);
-    req.push(trans_id as u8);
-    req.push(0); // Protocol ID 0
-    req.push(0);
-    req.push((pdu_len >> 8) as u8);
-    req.push(pdu_len as u8);
-    req.push(slave_id);
-    req.push(71); // FC 71 (CSModbus TCP)
-    req.push((cs_len & 0xFF) as u8);
-    req.extend_from_slice(&cs_pkg);
+    with_pooled_tcp_exchange(host, port, "Modbus TCP", timeout_ms, |stream| {
+        let trans_id = next_trans_id();
 
-    log_event(
-        "DEBUG",
-        "CSMODBUS_TX",
-        &format!("CSModbus TCP TX to {}: trans_id={}, unit={}, cs_len={}", addr_str, trans_id, slave_id, cs_len),
-        Some(&req),
-    );
+        let mut req = Vec::with_capacity(6 + pdu_len);
+        req.push((trans_id >> 8) as u8);
+        req.push(trans_id as u8);
+        req.push(0); // Protocol ID 0
+        req.push(0);
+        req.push((pdu_len >> 8) as u8);
+        req.push(pdu_len as u8);
+        req.push(slave_id);
+        req.push(71); // FC 71 (CSModbus TCP)
+        req.push((cs_len & 0xFF) as u8);
+        req.extend_from_slice(&cs_pkg);
 
-    stream.write_all(&req).map_err(|e| format!("CSModbus TCP write error: {}", e))?;
-    stream.flush().map_err(|e| format!("CSModbus TCP flush error: {}", e))?;
+        log_event(
+            "DEBUG",
+            "CSMODBUS_TX",
+            &format!(
+                "CSModbus TCP TX to {}: trans_id={}, unit={}, cs_len={}",
+                addr_str, trans_id, slave_id, cs_len
+            ),
+            Some(&req),
+        );
 
-    // Read MBAP header: 6 bytes
-    let mut mbap = [0u8; 6];
-    stream.read_exact(&mut mbap).map_err(|e| format!("CSModbus TCP read MBAP error: {}", e))?;
+        stream
+            .write_all(&req)
+            .map_err(|e| TcpExchangeError::Transport(format!("CSModbus TCP write error: {}", e)))?;
+        stream
+            .flush()
+            .map_err(|e| TcpExchangeError::Transport(format!("CSModbus TCP flush error: {}", e)))?;
 
-    let rx_trans_id = u16::from_be_bytes([mbap[0], mbap[1]]);
-    let remaining_len = u16::from_be_bytes([mbap[4], mbap[5]]) as usize;
+        // Read MBAP header: 6 bytes
+        let mut mbap = [0u8; 6];
+        stream.read_exact(&mut mbap).map_err(|e| {
+            TcpExchangeError::Transport(format!("CSModbus TCP read MBAP error: {}", e))
+        })?;
 
-    if remaining_len < 2 || remaining_len > 4096 {
-        return Err(format!("Invalid CSModbus TCP length in response: {}", remaining_len));
-    }
+        let rx_trans_id = u16::from_be_bytes([mbap[0], mbap[1]]);
+        let remaining_len = u16::from_be_bytes([mbap[4], mbap[5]]) as usize;
 
-    let mut pdu = vec![0u8; remaining_len];
-    stream.read_exact(&mut pdu).map_err(|e| format!("CSModbus TCP read PDU error: {}", e))?;
+        if remaining_len < 2 || remaining_len > 4096 {
+            return Err(TcpExchangeError::Transport(format!(
+                "Invalid CSModbus TCP length in response: {}",
+                remaining_len
+            )));
+        }
 
-    log_event(
-        "DEBUG",
-        "CSMODBUS_RX",
-        &format!("CSModbus TCP RX from {}: trans_id={}, pdu_len={}", addr_str, rx_trans_id, remaining_len),
-        Some(&pdu),
-    );
+        let mut pdu = vec![0u8; remaining_len];
+        stream.read_exact(&mut pdu).map_err(|e| {
+            TcpExchangeError::Transport(format!("CSModbus TCP read PDU error: {}", e))
+        })?;
 
-    let rx_fc = pdu[1];
-    if (rx_fc & 0x80) != 0 {
-        let ex_code = if pdu.len() > 2 { pdu[2] } else { 0 };
-        return Err(format!("Modbus Exception (0x{:02X}): {}", rx_fc, format_modbus_exception(ex_code)));
-    }
+        log_event(
+            "DEBUG",
+            "CSMODBUS_RX",
+            &format!(
+                "CSModbus TCP RX from {}: trans_id={}, pdu_len={}",
+                addr_str, rx_trans_id, remaining_len
+            ),
+            Some(&pdu),
+        );
 
-    if rx_fc != 71 {
-        return Err(format!("CSModbus FC mismatch: expected 71, got {}", rx_fc));
-    }
+        if rx_trans_id != trans_id {
+            return Err(TcpExchangeError::Transport(format!(
+                "CSModbus TCP transaction ID mismatch: expected {}, got {}",
+                trans_id, rx_trans_id
+            )));
+        }
 
-    if pdu.len() < 3 {
-        return Err("CSModbus response too short".to_string());
-    }
+        let rx_fc = pdu[1];
+        if (rx_fc & 0x80) != 0 {
+            let ex_code = if pdu.len() > 2 { pdu[2] } else { 0 };
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus Exception (0x{:02X}): {}",
+                rx_fc,
+                format_modbus_exception(ex_code)
+            )));
+        }
 
-    let raw_cs = &pdu[3..];
-    unpack_csbus_packet(raw_cs)
+        if rx_fc != 71 {
+            return Err(TcpExchangeError::Protocol(format!(
+                "CSModbus FC mismatch: expected 71, got {}",
+                rx_fc
+            )));
+        }
+
+        if pdu.len() < 3 {
+            return Err(TcpExchangeError::Transport(
+                "CSModbus response too short".to_string(),
+            ));
+        }
+
+        let raw_cs = &pdu[3..];
+        unpack_csbus_packet(raw_cs).map_err(TcpExchangeError::Protocol)
+    })
 }
 
 /// Exchange a SUTO CS-Bus packet over Modbus RTU (FC 70) gateway
@@ -437,27 +695,12 @@ pub fn exchange_cs_modbus_rtu(
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
     let addr_str = format!("{}:{}", host, port);
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("Invalid host/port '{}': {}", addr_str, e))?
-        .collect();
-
-    if addrs.is_empty() {
-        return Err(format!("Unable to resolve address: {}", addr_str));
-    }
-
-    let mut stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms.min(3000)))
-        .map_err(|e| format!("Failed to connect to Modbus RTU gateway {}: {}", addr_str, e))?;
-
-    let timeout = Duration::from_millis(timeout_ms.max(1000));
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_millis(1500))).map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
 
     let cs_pkg = if cs_packet.len() >= 5
         && cs_packet[1] as usize == cs_packet.len()
         && cs_packet[cs_packet.len() - 1] == 0x00
-        && calculate_csbus_checksum(&cs_packet[..cs_packet.len() - 2]) == cs_packet[cs_packet.len() - 2]
+        && calculate_csbus_checksum(&cs_packet[..cs_packet.len() - 2])
+            == cs_packet[cs_packet.len() - 2]
     {
         cs_packet.to_vec()
     } else {
@@ -474,68 +717,101 @@ pub fn exchange_cs_modbus_rtu(
     req.push(crc_lo);
     req.push(crc_hi);
 
-    log_event(
-        "DEBUG",
-        "CSMODBUS_RTU_TX",
-        &format!("CSModbus RTU TX to {}: unit={}, cs_len={}", addr_str, slave_id, cs_len),
-        Some(&req),
-    );
+    with_pooled_tcp_exchange(host, port, "Modbus RTU gateway", timeout_ms, |stream| {
+        log_event(
+            "DEBUG",
+            "CSMODBUS_RTU_TX",
+            &format!(
+                "CSModbus RTU TX to {}: unit={}, cs_len={}",
+                addr_str, slave_id, cs_len
+            ),
+            Some(&req),
+        );
 
-    stream.write_all(&req).map_err(|e| format!("CSModbus RTU write error: {}", e))?;
-    stream.flush().map_err(|e| format!("CSModbus RTU flush error: {}", e))?;
+        stream
+            .write_all(&req)
+            .map_err(|e| TcpExchangeError::Transport(format!("CSModbus RTU write error: {}", e)))?;
+        stream
+            .flush()
+            .map_err(|e| TcpExchangeError::Transport(format!("CSModbus RTU flush error: {}", e)))?;
 
-    let mut buf = vec![0u8; 1024];
-    let mut total_read = 0;
-    let start = std::time::Instant::now();
-    let read_limit = Duration::from_millis(timeout_ms.max(1500));
+        let mut buf = vec![0u8; 1024];
+        let mut total_read = 0;
+        let start = Instant::now();
+        let read_limit = Duration::from_millis(timeout_ms.max(1500));
 
-    while start.elapsed() < read_limit {
-        match stream.read(&mut buf[total_read..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                total_read += n;
-                // Minimum valid CSModbus RTU frame is 5 bytes (slave + fc + len + data + 2 crc)
-                if total_read >= 5 {
-                    let data_len = buf[2] as usize;
-                    if total_read >= 3 + data_len + 2 {
-                        break;
+        while start.elapsed() < read_limit {
+            match stream.read(&mut buf[total_read..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_read += n;
+                    // Minimum valid CSModbus RTU frame is 5 bytes (slave + fc + len + data + 2 crc)
+                    if total_read >= 5 {
+                        if (buf[1] & 0x80) != 0 {
+                            break;
+                        }
+                        let data_len = buf[2] as usize;
+                        if total_read >= 3 + data_len + 2 {
+                            break;
+                        }
                     }
                 }
+                Err(ref e)
+                    if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(TcpExchangeError::Transport(format!(
+                        "CSModbus RTU read error: {}",
+                        e
+                    )));
+                }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => return Err(format!("CSModbus RTU read error: {}", e)),
         }
-    }
 
-    if total_read < 5 {
-        return Err(format!("CSModbus RTU response too short ({} bytes)", total_read));
-    }
+        if total_read < 5 {
+            return Err(TcpExchangeError::Transport(format!(
+                "CSModbus RTU response too short ({} bytes)",
+                total_read
+            )));
+        }
 
-    let resp = &buf[..total_read];
-    let (calc_lo, calc_hi) = calculate_crc16(&resp[..resp.len() - 2]);
-    if calc_lo != resp[resp.len() - 2] || calc_hi != resp[resp.len() - 1] {
-        return Err("CSModbus RTU CRC verification failed".to_string());
-    }
+        let resp = &buf[..total_read];
+        let (calc_lo, calc_hi) = calculate_crc16(&resp[..resp.len() - 2]);
+        if calc_lo != resp[resp.len() - 2] || calc_hi != resp[resp.len() - 1] {
+            return Err(TcpExchangeError::Transport(
+                "CSModbus RTU CRC verification failed".to_string(),
+            ));
+        }
 
-    let rx_fc = resp[1];
-    if (rx_fc & 0x80) != 0 {
-        let ex_code = resp[2];
-        return Err(format!("CSModbus RTU Exception (0x{:02X}): {}", rx_fc, format_modbus_exception(ex_code)));
-    }
+        let rx_fc = resp[1];
+        if (rx_fc & 0x80) != 0 {
+            let ex_code = resp[2];
+            return Err(TcpExchangeError::Protocol(format!(
+                "Modbus RTU Exception (0x{:02X}): {}",
+                rx_fc,
+                format_modbus_exception(ex_code)
+            )));
+        }
 
-    if rx_fc != 70 {
-        return Err(format!("CSModbus RTU FC mismatch: expected 70, got {}", rx_fc));
-    }
+        if rx_fc != 70 {
+            return Err(TcpExchangeError::Protocol(format!(
+                "CSModbus RTU FC mismatch: expected 70, got {}",
+                rx_fc
+            )));
+        }
 
-    let payload_len = resp[2] as usize;
-    if resp.len() < 3 + payload_len + 2 {
-        return Err("Incomplete CSModbus RTU payload".to_string());
-    }
+        let payload_len = resp[2] as usize;
+        if resp.len() < 3 + payload_len + 2 {
+            return Err(TcpExchangeError::Transport(
+                "Incomplete CSModbus RTU payload".to_string(),
+            ));
+        }
 
-    let raw_cs = &resp[3..3 + payload_len];
-    unpack_csbus_packet(raw_cs)
+        let raw_cs = &resp[3..3 + payload_len];
+        unpack_csbus_packet(raw_cs).map_err(TcpExchangeError::Protocol)
+    })
 }
 
 #[tauri::command]
@@ -548,9 +824,42 @@ pub async fn suto_exchange_cs_modbus(
     timeout_ms: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let t_ms = timeout_ms.unwrap_or(2500);
-    if is_rtu.unwrap_or(false) {
-        exchange_cs_modbus_rtu(&host, port, slave_id, &cs_packet, t_ms)
-    } else {
-        exchange_cs_modbus_tcp(&host, port, slave_id, &cs_packet, t_ms)
+    let rtu = is_rtu.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        if rtu {
+            exchange_cs_modbus_rtu(&host, port, slave_id, &cs_packet, t_ms)
+        } else {
+            exchange_cs_modbus_tcp(&host, port, slave_id, &cs_packet, t_ms)
+        }
+    })
+    .await
+    .map_err(|e| format!("CSModbus exchange task error: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_endpoint_lock_is_shared_per_endpoint_and_distinct_across_hosts() {
+        let a1 = get_endpoint_lock("192.168.100.89:502");
+        let a2 = get_endpoint_lock("192.168.100.89:502");
+        let b1 = get_endpoint_lock("192.168.100.90:502");
+
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+
+        close_all_modbus_tcp_connections();
+        let a3 = get_endpoint_lock("192.168.100.89:502");
+        assert!(!Arc::ptr_eq(&a1, &a3));
+        close_all_modbus_tcp_connections();
+    }
+
+    #[test]
+    fn test_crc16_and_csbus_checksum() {
+        // Standard Modbus RTU request [01 03 00 06 00 02] -> CRC [24 0A]
+        let req = [0x01, 0x03, 0x00, 0x06, 0x00, 0x02];
+        let (lo, hi) = calculate_crc16(&req);
+        assert_eq!((lo, hi), (0x24, 0x0A));
     }
 }

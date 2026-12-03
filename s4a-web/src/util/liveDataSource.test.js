@@ -12,6 +12,12 @@ import {
   subscribeLive,
   setViewDemand,
   setRecordingDemand,
+  setActiveLocationChannels,
+  setRecordingChannels,
+  setAlarmChannels,
+  getDemandedChannels,
+  pausePolling,
+  resumePolling,
   isPolling,
   pollOnce,
   POLL_INTERVAL_MS,
@@ -21,13 +27,22 @@ import TauriSutoAPI from '../api/TauriSutoAPI';
 describe('liveDataSource', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    resumePolling();
     setViewDemand(false);
     setRecordingDemand(false);
+    setActiveLocationChannels(null);
+    setRecordingChannels(null);
+    setAlarmChannels(null);
+    vi.clearAllMocks();
   });
 
   afterEach(() => {
+    resumePolling();
     setViewDemand(false);
     setRecordingDemand(false);
+    setActiveLocationChannels(null);
+    setRecordingChannels(null);
+    setAlarmChannels(null);
     vi.useRealTimers();
     vi.clearAllMocks();
   });
@@ -66,5 +81,53 @@ describe('liveDataSource', () => {
     off();
     await pollOnce();
     expect(seen).toHaveLength(0);
+  });
+
+  it('keeps Online View polling unrestricted (null) even when ProcessScape alarmChannels are set', async () => {
+    // Background ProcessScape alarm channels saved from another device
+    setAlarmChannels([{ id: 'ch_saved_usb_1', deviceId: 'dev_usb_1' }]);
+    expect(getDemandedChannels()).toEqual([{ id: 'ch_saved_usb_1', deviceId: 'dev_usb_1' }]);
+    expect(isPolling()).toBe(true);
+    vi.clearAllMocks();
+
+    // User opens Online View (unrestricted viewDemand with activeLocationChannels === null)
+    setViewDemand(true);
+    expect(getDemandedChannels()).toBeNull();
+
+    // Must trigger an immediate poll with demandedChannels: null so newly connected
+    // devices (e.g. Modbus TCP) update immediately without being filtered out
+    await vi.advanceTimersByTimeAsync(0);
+    expect(TauriSutoAPI.getMeasurementData).toHaveBeenCalledWith(null, { demandedChannels: null });
+  });
+
+  it('preserves ProcessScape scoped demand when activeLocationChannels is an array alongside alarmChannels', () => {
+    setAlarmChannels([{ id: 'ch_alarm_1', deviceId: 'dev_a' }]);
+    setActiveLocationChannels([{ id: 'ch_loc_1', deviceId: 'dev_b' }]);
+    setViewDemand(true);
+
+    expect(getDemandedChannels()).toEqual([
+      { id: 'ch_loc_1', deviceId: 'dev_b' },
+      { id: 'ch_alarm_1', deviceId: 'dev_a' },
+    ]);
+  });
+
+  it('keeps single-device recording unrestricted even when alarmChannels are set', () => {
+    setAlarmChannels([{ id: 'ch_alarm_1', deviceId: 'dev_a' }]);
+    setRecordingChannels(null);
+    setRecordingDemand(true);
+
+    expect(getDemandedChannels()).toBeNull();
+  });
+
+  it('triggers an immediate poll upon resumePolling when poller is active', async () => {
+    pausePolling();
+    setViewDemand(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(TauriSutoAPI.getMeasurementData).not.toHaveBeenCalled();
+
+    resumePolling();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(TauriSutoAPI.getMeasurementData).toHaveBeenCalledTimes(1);
+    expect(TauriSutoAPI.getMeasurementData).toHaveBeenCalledWith(null, { demandedChannels: null });
   });
 });

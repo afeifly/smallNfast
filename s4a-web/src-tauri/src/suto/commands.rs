@@ -180,6 +180,53 @@ pub fn is_hub_device(id: u16) -> bool {
     )
 }
 
+/// Check whether a device is a standalone flow/dewpoint sensor (e.g. S403/S423,
+/// S461/S463, S418/S415/S419, S401, S120) that does NOT support Color Display
+/// screenshots (0x09/0x08/0x0D) or S331/S600 hub session file lists (0x03/0xFF/0x04,0x12,0x24).
+pub fn is_standalone_flow_meter(id: u16, name_hint: Option<&str>) -> bool {
+    // Never classify hubs or portable display analyzers (S600-1/AC, S605, S606, DP500/520) as standalone flow meters.
+    if is_hub_device(id)
+        || matches!(
+            id,
+            0x1069
+                | 0x106F
+                | 0x121E
+                | 0x121F
+                | 0x1220
+                | 0x1221
+                | DEVICE_TYPE_S505_DP500
+                | DEVICE_TYPE_S505_DP520
+        )
+    {
+        return false;
+    }
+
+    if is_s403_family(id)
+        || is_s461_family(id)
+        || matches!(id, DEVICE_TYPE_S401 | DEVICE_TYPE_S120 | 403 | 423 | 461 | 463 | 418)
+        || (id >= DEVICE_TYPE_S418_MIN && id <= DEVICE_TYPE_S418_MAX)
+    {
+        return true;
+    }
+
+    if let Some(name) = name_hint {
+        let lower = name.to_lowercase();
+        if lower.contains("s403")
+            || lower.contains("s423")
+            || lower.contains("s461")
+            || lower.contains("s463")
+            || lower.contains("s418")
+            || lower.contains("s415")
+            || lower.contains("s419")
+            || lower.contains("s401")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Decoded device information from the discovery (`'A'` / 0x41) reply.
 /// Mirrors CSLib `CSCOMM_DEVICE_ID` (8-byte struct).
 #[derive(Debug, Clone, Copy, Default)]
@@ -638,4 +685,29 @@ pub fn parse_measurement_values(payload: &[u8], channels: &[ChannelInfo]) -> Vec
     }
 
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_standalone_flow_meter_classification() {
+        // Standalone flow meters (by ID or USB product name hint)
+        assert!(is_standalone_flow_meter(DEVICE_TYPE_S403, None));
+        assert!(is_standalone_flow_meter(DEVICE_TYPE_S423, None));
+        assert!(is_standalone_flow_meter(DEVICE_TYPE_S461, None));
+        assert!(is_standalone_flow_meter(DEVICE_TYPE_S463, None));
+        assert!(is_standalone_flow_meter(0x1218, None)); // S418-DN32
+        assert!(is_standalone_flow_meter(0x0000, Some("S403TCP")));
+        assert!(is_standalone_flow_meter(0x0000, Some("S463 SA")));
+
+        // Hubs & Color Displays must NOT be treated as standalone flow meters
+        assert!(!is_standalone_flow_meter(DEVICE_TYPE_S331, None));
+        assert!(!is_standalone_flow_meter(DEVICE_TYPE_S600, None));
+        assert!(!is_standalone_flow_meter(0x121E, None)); // S605I
+        assert!(!is_standalone_flow_meter(0x1220, None)); // S606I
+        assert!(!is_standalone_flow_meter(DEVICE_TYPE_S505_DP500, None));
+        assert!(!is_standalone_flow_meter(0x0000, Some("Color Display")));
+    }
 }

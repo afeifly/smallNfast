@@ -21,6 +21,7 @@ let viewDemand = false;
 let recordingDemand = false;
 let timer = null;
 let inFlight = false;
+let pendingRefresh = false;
 let activeLocationChannels = null; // null: unrestricted (all channels); Array: channels in active location
 let recordingChannels = null; // null or Array of channels being recorded
 let alarmChannels = null; // null or Array of channels demanded by alarms across all locations
@@ -44,6 +45,17 @@ function dispatch(result) {
  * 4. When outside ProcessScape (unrestricted): null (all connected channels)
  */
 export function getDemandedChannels() {
+  // An active unrestricted consumer (e.g., standard Online View where
+  // activeLocationChannels is null, or single-device live recording where
+  // recordingChannels is null) requires all channels of the connected device.
+  // Its union with any scoped background list (such as ProcessScape alarmChannels)
+  // is still unrestricted (null).
+  const isUnrestrictedView = viewDemand && !Array.isArray(activeLocationChannels);
+  const isUnrestrictedRec = recordingDemand && !Array.isArray(recordingChannels);
+  if (isUnrestrictedView || isUnrestrictedRec) {
+    return null;
+  }
+
   const isRec = recordingDemand && Array.isArray(recordingChannels);
   const isLoc = Array.isArray(activeLocationChannels);
   const isAlarm = Array.isArray(alarmChannels) && alarmChannels.length > 0;
@@ -77,7 +89,7 @@ export function setActiveLocationChannels(channels) {
   activeLocationChannels = Array.isArray(channels) ? channels : null;
   // If poller is active, trigger an immediate poll to refresh new location channels immediately
   if (timer !== null) {
-    poll();
+    triggerPoll();
   }
 }
 
@@ -85,7 +97,7 @@ export function setActiveLocationChannels(channels) {
 export function setRecordingChannels(channels) {
   recordingChannels = Array.isArray(channels) ? channels : null;
   if (timer !== null) {
-    poll();
+    triggerPoll();
   }
 }
 
@@ -94,7 +106,7 @@ export function setAlarmChannels(channels) {
   alarmChannels = Array.isArray(channels) ? channels : null;
   sync();
   if (timer !== null) {
-    poll();
+    triggerPoll();
   }
 }
 
@@ -107,12 +119,27 @@ export function pausePolling() {
 
 /** Resume the background live polling loop */
 export function resumePolling() {
+  const wasPaused = isPaused;
   isPaused = false;
+  if (wasPaused && timer !== null) {
+    triggerPoll();
+  }
+}
+
+/** Request a poll immediately, or queue one follow-up if a poll is currently in flight. */
+function triggerPoll() {
+  if (isPaused) return;
+  if (inFlight) {
+    pendingRefresh = true;
+    return;
+  }
+  poll();
 }
 
 async function poll() {
   if (inFlight || isPaused) return;
   inFlight = true;
+  pendingRefresh = false;
   try {
     const demanded = getDemandedChannels();
     const res = await TauriSutoAPI.getMeasurementData(null, { demandedChannels: demanded });
@@ -121,6 +148,10 @@ async function poll() {
     console.warn('[LiveDataSource] poll failed:', e);
   } finally {
     inFlight = false;
+    if (pendingRefresh && !isPaused && timer !== null) {
+      pendingRefresh = false;
+      poll();
+    }
   }
 }
 
@@ -144,14 +175,26 @@ export function subscribeLive(fn) {
 
 /** Declare whether the Online View currently wants live data. */
 export function setViewDemand(active) {
-  viewDemand = Boolean(active);
+  const next = Boolean(active);
+  const turnedOn = next && !viewDemand;
+  viewDemand = next;
+  const hadTimer = timer !== null;
   sync();
+  if (turnedOn && hadTimer) {
+    triggerPoll();
+  }
 }
 
 /** Declare whether the recorder currently wants live data. */
 export function setRecordingDemand(active) {
-  recordingDemand = Boolean(active);
+  const next = Boolean(active);
+  const turnedOn = next && !recordingDemand;
+  recordingDemand = next;
+  const hadTimer = timer !== null;
   sync();
+  if (turnedOn && hadTimer) {
+    triggerPoll();
+  }
 }
 
 /** One-shot poll outside the interval (manual refresh / rescan). */

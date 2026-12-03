@@ -7,6 +7,10 @@
 
 use super::logger::log_event;
 use super::transport::SutoTransport;
+use super::usb_select::{
+    build_usbio_set_configuration, parse_usbio_config_info, select_usbio_bulk_endpoints,
+    USBIO_CONFIG_INFO_SIZE,
+};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -46,27 +50,11 @@ const IOCTL_USBIO_SET_CONFIGURATION: u32 = 0x80942024;
 const IOCTL_USBIO_GET_CONFIG_INFO: u32 = 0x80942050;
 const IOCTL_USBIO_BIND_PIPE: u32 = 0x80942078;
 
-const BULK_OUT_ENDPOINT: u8 = 0x03;
-const BULK_IN_ENDPOINT: u8 = 0x81;
+const FALLBACK_BULK_OUT_ENDPOINTS: [u8; 3] = [0x03, 0x01, 0x02];
+const FALLBACK_BULK_IN_ENDPOINTS: [u8; 3] = [0x81, 0x82, 0x83];
 
 const GET_DESCRIPTOR_REQ: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
-
-// Exact 260-byte SET_CONFIGURATION blob (API-hook capture, 2026-10-14).
-// cfg_index = 0, nb_of_interfaces = 2, USBIO_MAX_INTERFACES = 32 entries.
-// Replicate the captured bytes verbatim per spec §3.2.
-const SET_CONFIGURATION_260: [u8; 260] = {
-    let mut b = [0u8; 260];
-    b[0] = 0x00; b[1] = 0x00;              // CfgIndex = 0
-    b[2] = 0x02; b[3] = 0x00;              // NbOfInterfaces = 2
-    // If0: interface 0, alt 0, observed tail 00 00 01 00
-    b[4] = 0x00; b[5] = 0x00; b[6] = 0x00; b[7] = 0x00;
-    b[8] = 0x00; b[9] = 0x00; b[10] = 0x01; b[11] = 0x00;
-    // If1: interface 1, alt 0, observed tail 00 00 01 00
-    b[12] = 0x01; b[13] = 0x00; b[14] = 0x00; b[15] = 0x00;
-    b[16] = 0x00; b[17] = 0x00; b[18] = 0x01; b[19] = 0x00;
-    // [20..260] already zero
-    b
-};
+const GET_CONFIG_DESCRIPTOR_REQ: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
 
 pub struct WindowsUsbTransport {
     main_handle: HANDLE,
@@ -279,98 +267,296 @@ impl WindowsUsbTransport {
                 Some(&desc_out[..ret as usize]),
             );
 
-            // 3. SET_CONFIGURATION (260 bytes verbatim per spec §3.2, best-effort)
-            log_event("INFO", "USB_OPEN", "Step 3/5: IOCTL_USBIO_SET_CONFIGURATION (0x80942024, 260 bytes verbatim)...", None);
-            let cfg_ok = DeviceIoControl(
+            // 2.5 Best-effort GET_DESCRIPTOR (Configuration Descriptor, 9 bytes) to learn bNumInterfaces
+            let mut cfg_desc_out = [0u8; 9];
+            let mut cfg_desc_ret = 0u32;
+            let cfg_desc_ok = DeviceIoControl(
                 main_h,
-                IOCTL_USBIO_SET_CONFIGURATION,
-                SET_CONFIGURATION_260.as_ptr() as *const c_void,
-                260,
-                null_mut(),
-                0,
-                &mut ret,
+                IOCTL_USBIO_GET_DESCRIPTOR,
+                GET_CONFIG_DESCRIPTOR_REQ.as_ptr() as *const c_void,
+                GET_CONFIG_DESCRIPTOR_REQ.len() as u32,
+                cfg_desc_out.as_mut_ptr() as *mut c_void,
+                cfg_desc_out.len() as u32,
+                &mut cfg_desc_ret,
                 null_mut(),
             );
-            log_event(
-                if cfg_ok != 0 { "INFO" } else { "WARN" },
-                "USB_CFG",
-                &format!("IOCTL_USBIO_SET_CONFIGURATION returned code={}, ret={}, last_err={}", cfg_ok, ret, GetLastError()),
-                Some(&SET_CONFIGURATION_260[..20]),
-            );
+            let reported_ifaces: Option<u16> = if cfg_desc_ok != 0
+                && cfg_desc_ret >= 9
+                && cfg_desc_out[0] == 0x09
+                && cfg_desc_out[1] == 0x02
+                && cfg_desc_out[4] > 0
+            {
+                log_event(
+                    "INFO",
+                    "USB_DESC",
+                    &format!(
+                        "Configuration Descriptor verified: bNumInterfaces={}, bConfigurationValue={}",
+                        cfg_desc_out[4], cfg_desc_out[5]
+                    ),
+                    Some(&cfg_desc_out[..cfg_desc_ret as usize]),
+                );
+                Some(cfg_desc_out[4] as u16)
+            } else {
+                None
+            };
 
-            // 3.1 GET_CONFIG_INFO (0x80942050, 776 bytes out - read-only per spec §3.1/3.3)
-            let mut cfg_info = [0u8; 776];
+            // 3. SET_CONFIGURATION (260 bytes, trying reported interface count first, then 2/1/3 fallbacks)
+            let mut iface_counts: Vec<u16> = Vec::new();
+            if let Some(n) = reported_ifaces {
+                iface_counts.push(n);
+            }
+            for fallback_n in [2u16, 1u16, 3u16] {
+                if !iface_counts.contains(&fallback_n) {
+                    iface_counts.push(fallback_n);
+                }
+            }
+
+            for n_ifaces in iface_counts {
+                let cfg_blob = build_usbio_set_configuration(n_ifaces);
+                log_event(
+                    "INFO",
+                    "USB_OPEN",
+                    &format!(
+                        "Step 3/5: IOCTL_USBIO_SET_CONFIGURATION (0x80942024, NbOfInterfaces={})...",
+                        n_ifaces
+                    ),
+                    None,
+                );
+                let cfg_ok = DeviceIoControl(
+                    main_h,
+                    IOCTL_USBIO_SET_CONFIGURATION,
+                    cfg_blob.as_ptr() as *const c_void,
+                    cfg_blob.len() as u32,
+                    null_mut(),
+                    0,
+                    &mut ret,
+                    null_mut(),
+                );
+                let cfg_err = if cfg_ok != 0 { 0 } else { GetLastError() };
+                log_event(
+                    if cfg_ok != 0 { "INFO" } else { "WARN" },
+                    "USB_CFG",
+                    &format!(
+                        "IOCTL_USBIO_SET_CONFIGURATION (NbOfInterfaces={}) returned code={}, ret={}, last_err={} (0x{:08X})",
+                        n_ifaces, cfg_ok, ret, cfg_err, cfg_err
+                    ),
+                    Some(&cfg_blob[..28]),
+                );
+                if cfg_ok != 0 {
+                    break;
+                }
+            }
+
+            // 3.1 GET_CONFIG_INFO (0x80942050, 776 bytes out) to discover actual Bulk IN/OUT endpoints
+            let mut cfg_info = [0u8; USBIO_CONFIG_INFO_SIZE];
+            let mut info_ret = 0u32;
             let info_ok = DeviceIoControl(
                 main_h,
                 IOCTL_USBIO_GET_CONFIG_INFO,
                 null(),
                 0,
                 cfg_info.as_mut_ptr() as *mut c_void,
-                776,
-                &mut ret,
+                cfg_info.len() as u32,
+                &mut info_ret,
                 null_mut(),
             );
             log_event(
-                "DEBUG",
+                if info_ok != 0 { "INFO" } else { "WARN" },
                 "USB_CFG",
-                &format!("IOCTL_USBIO_GET_CONFIG_INFO returned code={}, ret={}", info_ok, ret),
+                &format!("IOCTL_USBIO_GET_CONFIG_INFO returned code={}, ret={}", info_ok, info_ret),
                 None,
             );
 
-            // 4. Open OUT pipe (bind endpoint 0x03)
-            log_event("INFO", "USB_OPEN", "Step 4/5: Binding OUT Pipe (endpoint 0x03)...", None);
-            let pipe_out_h = Self::open_handle(&wide_path)?;
-            let ep_out: u8 = BULK_OUT_ENDPOINT;
-            let bind_out_ok = DeviceIoControl(
-                pipe_out_h,
-                IOCTL_USBIO_BIND_PIPE,
-                &ep_out as *const _ as *const c_void,
-                1,
-                null_mut(),
-                0,
-                &mut ret,
-                null_mut(),
-            );
-            if bind_out_ok == 0 {
-                let err = GetLastError();
-                CloseHandle(pipe_out_h);
-                CloseHandle(main_h);
-                let msg = format!("BIND_PIPE (OUT endpoint 0x03) failed, error: {}", err);
-                log_event("ERROR", "USB_PIPE", &msg, None);
-                return Err(msg);
-            }
-            log_event("INFO", "USB_PIPE", "OUT Pipe (endpoint 0x03) successfully bound", None);
+            let discovered_eps: Option<(u8, u8)> = if info_ok != 0 && (info_ret as usize) >= USBIO_CONFIG_INFO_SIZE {
+                if let Some(parsed) = parse_usbio_config_info(&cfg_info) {
+                    for iface in &parsed.interfaces {
+                        log_event(
+                            "INFO",
+                            "USB_CFG",
+                            &format!(
+                                "  Interface {} alt={} class=0x{:02X} sub=0x{:02X} proto=0x{:02X} pipes={}",
+                                iface.interface_number,
+                                iface.alternate_setting,
+                                iface.class,
+                                iface.sub_class,
+                                iface.protocol,
+                                iface.number_of_pipes
+                            ),
+                            None,
+                        );
+                    }
+                    for pipe in &parsed.pipes {
+                        log_event(
+                            "INFO",
+                            "USB_CFG",
+                            &format!(
+                                "  Pipe ep=0x{:02X} type={} maxPkt={} maxXfer={} iface={}",
+                                pipe.endpoint_address,
+                                pipe.pipe_type,
+                                pipe.maximum_packet_size,
+                                pipe.maximum_transfer_size,
+                                pipe.interface_number
+                            ),
+                            None,
+                        );
+                    }
+                    let selected = select_usbio_bulk_endpoints(&parsed);
+                    if let Some((ep_in, ep_out)) = selected {
+                        log_event(
+                            "INFO",
+                            "USB_CFG",
+                            &format!(
+                                "Selected SUTO Bulk endpoints from GET_CONFIG_INFO: IN=0x{:02X}, OUT=0x{:02X}",
+                                ep_in, ep_out
+                            ),
+                            None,
+                        );
+                    }
+                    selected
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-            // 5. Open IN pipe (bind endpoint 0x81)
-            log_event("INFO", "USB_OPEN", "Step 5/5: Binding IN Pipe (endpoint 0x81)...", None);
-            let pipe_in_h = Self::open_handle(&wide_path)?;
-            let ep_in: u8 = BULK_IN_ENDPOINT;
-            let bind_in_ok = DeviceIoControl(
-                pipe_in_h,
-                IOCTL_USBIO_BIND_PIPE,
-                &ep_in as *const _ as *const c_void,
-                1,
-                null_mut(),
-                0,
-                &mut ret,
-                null_mut(),
-            );
-            if bind_in_ok == 0 {
-                let err = GetLastError();
-                CloseHandle(pipe_in_h);
-                CloseHandle(pipe_out_h);
-                CloseHandle(main_h);
-                let msg = format!("BIND_PIPE (IN endpoint 0x81) failed, error: {}", err);
-                log_event("ERROR", "USB_PIPE", &msg, None);
-                return Err(msg);
+            let mut out_candidates: Vec<u8> = Vec::new();
+            let mut in_candidates: Vec<u8> = Vec::new();
+            if let Some((ep_in, ep_out)) = discovered_eps {
+                in_candidates.push(ep_in);
+                out_candidates.push(ep_out);
             }
-            log_event("INFO", "USB_PIPE", "IN Pipe (endpoint 0x81) successfully bound", None);
+            for ep in FALLBACK_BULK_OUT_ENDPOINTS {
+                if !out_candidates.contains(&ep) {
+                    out_candidates.push(ep);
+                }
+            }
+            for ep in FALLBACK_BULK_IN_ENDPOINTS {
+                if !in_candidates.contains(&ep) {
+                    in_candidates.push(ep);
+                }
+            }
+
+            // 4. Open OUT pipe (try discovered Bulk OUT endpoint first, then fallbacks)
+            log_event(
+                "INFO",
+                "USB_OPEN",
+                &format!("Step 4/5: Binding OUT Pipe (candidates: {:02X?})...", out_candidates),
+                None,
+            );
+            let pipe_out_h = Self::open_handle(&wide_path)?;
+            let mut bound_out: Option<u8> = None;
+            let mut last_out_err: u32 = 0;
+            for &ep_out in &out_candidates {
+                let bind_out_ok = DeviceIoControl(
+                    pipe_out_h,
+                    IOCTL_USBIO_BIND_PIPE,
+                    &ep_out as *const _ as *const c_void,
+                    1,
+                    null_mut(),
+                    0,
+                    &mut ret,
+                    null_mut(),
+                );
+                if bind_out_ok != 0 {
+                    bound_out = Some(ep_out);
+                    break;
+                }
+                last_out_err = GetLastError();
+                log_event(
+                    "WARN",
+                    "USB_PIPE",
+                    &format!(
+                        "BIND_PIPE (OUT endpoint 0x{:02X}) failed, error: {} (0x{:08X})",
+                        ep_out, last_out_err, last_out_err
+                    ),
+                    None,
+                );
+            }
+            let bound_out_ep = match bound_out {
+                Some(ep) => {
+                    log_event("INFO", "USB_PIPE", &format!("OUT Pipe (endpoint 0x{:02X}) successfully bound", ep), None);
+                    ep
+                }
+                None => {
+                    CloseHandle(pipe_out_h);
+                    CloseHandle(main_h);
+                    let msg = format!(
+                        "BIND_PIPE (OUT endpoints {:02X?}) failed, last error: {} (0x{:08X})",
+                        out_candidates, last_out_err, last_out_err
+                    );
+                    log_event("ERROR", "USB_PIPE", &msg, None);
+                    return Err(msg);
+                }
+            };
+
+            // 5. Open IN pipe (try discovered Bulk IN endpoint first, then fallbacks)
+            log_event(
+                "INFO",
+                "USB_OPEN",
+                &format!("Step 5/5: Binding IN Pipe (candidates: {:02X?})...", in_candidates),
+                None,
+            );
+            let pipe_in_h = Self::open_handle(&wide_path)?;
+            let mut bound_in: Option<u8> = None;
+            let mut last_in_err: u32 = 0;
+            for &ep_in in &in_candidates {
+                let bind_in_ok = DeviceIoControl(
+                    pipe_in_h,
+                    IOCTL_USBIO_BIND_PIPE,
+                    &ep_in as *const _ as *const c_void,
+                    1,
+                    null_mut(),
+                    0,
+                    &mut ret,
+                    null_mut(),
+                );
+                if bind_in_ok != 0 {
+                    bound_in = Some(ep_in);
+                    break;
+                }
+                last_in_err = GetLastError();
+                log_event(
+                    "WARN",
+                    "USB_PIPE",
+                    &format!(
+                        "BIND_PIPE (IN endpoint 0x{:02X}) failed, error: {} (0x{:08X})",
+                        ep_in, last_in_err, last_in_err
+                    ),
+                    None,
+                );
+            }
+            let bound_in_ep = match bound_in {
+                Some(ep) => {
+                    log_event("INFO", "USB_PIPE", &format!("IN Pipe (endpoint 0x{:02X}) successfully bound", ep), None);
+                    ep
+                }
+                None => {
+                    CloseHandle(pipe_in_h);
+                    CloseHandle(pipe_out_h);
+                    CloseHandle(main_h);
+                    let msg = format!(
+                        "BIND_PIPE (IN endpoints {:02X?}) failed, last error: {} (0x{:08X})",
+                        in_candidates, last_in_err, last_in_err
+                    );
+                    log_event("ERROR", "USB_PIPE", &msg, None);
+                    return Err(msg);
+                }
+            };
 
             self.main_handle = main_h;
             self.pipe_out = pipe_out_h;
             self.pipe_in = pipe_in_h;
 
-            log_event("INFO", "USB_OPEN", "🎉 SUTO Direct USB Connection fully initialized and ready!", None);
+            log_event(
+                "INFO",
+                "USB_OPEN",
+                &format!(
+                    "SUTO Direct USB Connection fully initialized and ready! (IN=0x{:02X}, OUT=0x{:02X})",
+                    bound_in_ep, bound_out_ep
+                ),
+                None,
+            );
             Ok(())
         }
     }

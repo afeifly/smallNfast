@@ -34,6 +34,8 @@ import {
   AIR_DELIVERY_UNIT,
   convertFlowRate,
 } from '../../analysis/MeasurementUnit.js';
+import AnalysisStore from '../../analysis/AnalysisStore.js';
+import { exportReportToPdf } from '../../util/reportPdfExport.js';
 import ThresholdPickerDialog from './ThresholdPickerDialog.jsx';
 import './Analyze.css';
 
@@ -205,13 +207,16 @@ export default function CompressorAnalyze() {
   const [copyTargetValue, setCopyTargetValue] = useState('all');
   const [thresholdPickerOpen, setThresholdPickerOpen] = useState(false);
 
-  // Mobile view switcher ('config' | 'report')
+  // Mobile view switcher ('config' | 'report') & Report detail density ('compact' | 'detailed')
   const [mobileTab, setMobileTab] = useState('config');
+  const [reportDetailMode, setReportDetailMode] = useState('compact');
+  const [exportingPdf, setExportingPdf] = useState(false);
 
-  // Refs for d3 charts
+  // Refs for d3 charts & printable report container
   const pieRef = useRef(null);
   const barRef = useRef(null);
   const flowBarRef = useRef(null);
+  const reportContentRef = useRef(null);
 
   // Draw compressor charts when results change
   useEffect(() => {
@@ -230,17 +235,51 @@ export default function CompressorAnalyze() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analyzeMode, flowReport]);
 
-  // Discover channels up-front so mode & channel selectors are populated before first run
+  // Discover channels & hydrate saved AnalysisStore state for the active file
   useEffect(() => {
     let cancelled = false;
     if (!TestAPI.isFileLoaded || !TestAPI.isFileLoaded()) return undefined;
+
+    const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+    const saved = fileKey ? AnalysisStore.getAnalysisState(fileKey) : null;
+
+    if (saved) {
+      if (saved.analyzeMode) setAnalyzeMode(saved.analyzeMode);
+      if (saved.airDeliveryUnit) setAirDeliveryUnit(saved.airDeliveryUnit);
+      if (saved.leakThreshold != null) setLeakThreshold(saved.leakThreshold);
+      if (saved.currency) setCurrency(saved.currency);
+      if (saved.costPerM3 != null) setCostPerM3(saved.costPerM3);
+      if (saved.energyCost != null) setEnergyCost(saved.energyCost);
+      if (saved.dualTariff != null) setDualTariff(Boolean(saved.dualTariff));
+      if (saved.tariff1StartHour != null) setTariff1StartHour(saved.tariff1StartHour);
+      if (saved.tariff1EndHour != null) setTariff1EndHour(saved.tariff1EndHour);
+      if (saved.tariff1Cost != null) setTariff1Cost(saved.tariff1Cost);
+      if (saved.tariff2StartHour != null) setTariff2StartHour(saved.tariff2StartHour);
+      if (saved.tariff2EndHour != null) setTariff2EndHour(saved.tariff2EndHour);
+      if (saved.tariff2Cost != null) setTariff2Cost(saved.tariff2Cost);
+      if (saved.voltage != null) setVoltage(saved.voltage);
+      if (saved.co2PerKwh != null) setCo2PerKwh(saved.co2PerKwh);
+      if (saved.showCO2 != null) setShowCO2(Boolean(saved.showCO2));
+      if (saved.workHourPerYear != null) setWorkHourPerYear(saved.workHourPerYear);
+      if (saved.startTimeStr) setStartTimeStr(saved.startTimeStr);
+      if (saved.stopTimeStr) setStopTimeStr(saved.stopTimeStr);
+      if (saved.systemFlowChannelId != null) setSystemFlowChannelId(saved.systemFlowChannelId);
+      if (Array.isArray(saved.selectedFlowChannelIds) && saved.selectedFlowChannelIds.length > 0) {
+        setSelectedFlowChannelIds(saved.selectedFlowChannelIds);
+      }
+      if (Array.isArray(saved.compressors) && saved.compressors.length > 0) {
+        setCompressors(saved.compressors);
+      }
+    }
+
     if (TestAPI.getFileTimeRange) {
       const range = TestAPI.getFileTimeRange();
       if (range && range.start && range.stop) {
-        setStartTimeStr((prev) => prev || formatDateTime(range.start));
-        setStopTimeStr((prev) => prev || formatDateTime(range.stop));
+        setStartTimeStr((prev) => prev || (saved?.startTimeStr || formatDateTime(range.start)));
+        setStopTimeStr((prev) => prev || (saved?.stopTimeStr || formatDateTime(range.stop)));
       }
     }
+
     TestAPI.getChannels((res) => {
       if (cancelled) return;
       const chs = res ? res.logging_chs || [] : [];
@@ -256,12 +295,72 @@ export default function CompressorAnalyze() {
         setSelectedFlowChannelIds((prev) => (prev.length > 0 ? prev : flows.map((f) => f.channel_id)));
       }
       // Auto-select Flow Analyses mode when the file has flow channels and no electrical channels
-      if (elecCount === 0 && flows.length > 0) {
+      if (!saved && elecCount === 0 && flows.length > 0) {
         setAnalyzeMode('flow');
       }
     });
-    return () => { cancelled = true; };
+
+    const unsub = AnalysisStore.subscribe((evt) => {
+      if (cancelled) return;
+      if (evt.fileKey !== (fileKey || '__default__')) return;
+      if (evt.type === 'clear') {
+        setCompressors([]);
+        setSystemResult(null);
+        setSystemFlowResult(null);
+        setSystemComparison(null);
+        setFlowReport(null);
+        setLeakThreshold(0);
+      } else if (evt.type === 'update' && evt.state && evt.state.leakThreshold != null) {
+        setLeakThreshold(evt.state.leakThreshold);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, []);
+
+  const persistCurrentAnalysisState = (overrides = {}) => {
+    const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+    if (!fileKey) return;
+    AnalysisStore.saveAnalysisState(fileKey, {
+      hasAnalysis: true,
+      analyzeMode,
+      airDeliveryUnit,
+      leakThreshold,
+      currency,
+      costPerM3,
+      energyCost,
+      dualTariff,
+      tariff1StartHour,
+      tariff1EndHour,
+      tariff1Cost,
+      tariff2StartHour,
+      tariff2EndHour,
+      tariff2Cost,
+      voltage,
+      co2PerKwh,
+      showCO2,
+      workHourPerYear,
+      startTimeStr,
+      stopTimeStr,
+      systemFlowChannelId,
+      selectedFlowChannelIds,
+      compressors,
+      ...overrides,
+    });
+  };
+
+  const handleCalibrateInGraphicView = () => {
+    persistCurrentAnalysisState();
+    AnalysisStore.setPendingGraphicAction({
+      openAnalyze: true,
+      viewMode: 'raw',
+      openLeakage: true,
+    });
+    window.dispatchEvent(new CustomEvent('s4a:openGraphicAnalyze'));
+  };
 
   const toggleFlowChannelSelection = (chId) => {
     setSelectedFlowChannelIds((prev) => (
@@ -613,6 +712,14 @@ export default function CompressorAnalyze() {
         setSystemComparison(finalOut.systemComparison);
         setFlowReport(null);
       }
+
+      // Persist active analysis configuration so GraphicView unlocks Analyze Overlay & syncs leakage
+      persistCurrentAnalysisState({
+        analyzeMode: effectiveMode,
+        systemFlowChannelId: effectiveSysFlowId,
+        selectedFlowChannelIds: activeFlowIds,
+        compressors: comps,
+      });
     } catch (e) {
       console.error('Analysis error:', e);
       setError((intl.get('COMP_ERR_ANALYSIS_FAILED') || 'Analysis failed: ') + e.message);
@@ -692,8 +799,17 @@ export default function CompressorAnalyze() {
     svg.selectAll('*').remove();
     svg.attr('viewBox', `0 0 ${width} ${height}`);
 
+    const formatBarLabel = (desc, maxLen = 16) => {
+      const s = String(desc || '');
+      if (s.length <= maxLen) return s;
+      const head = Math.floor((maxLen - 1) / 2);
+      const tail = maxLen - 1 - head;
+      return `${s.slice(0, head)}…${s.slice(-tail)}`;
+    };
+
     const data = compressors.filter((c) => c.Selected).map((c, i) => ({
-      label: c.Description.length > 15 ? c.Description.slice(0, 15) + '...' : c.Description,
+      id: String(i),
+      label: formatBarLabel(c.Description, 16),
       full: c.FullLoadEnergyConsumption,
       unload: c.UnLoadEnergyConsumption,
       noload: c.NoLoadEnergyConsumption,
@@ -703,9 +819,9 @@ export default function CompressorAnalyze() {
 
     if (data.length === 0) return;
 
-    const x0 = d3.scaleBand().domain(data.map((d) => d.label)).range([margin.left, width - margin.right]).padding(0.1);
+    const x0 = d3.scaleBand().domain(data.map((d) => d.id)).range([margin.left, width - margin.right]).padding(0.14);
     const x1 = d3.scaleBand().domain(['full', 'unload', 'noload']).range([0, x0.bandwidth()]).padding(0.05);
-    const yMax = Math.max(1, (d3.max(data, (d) => d.total) || 1) * 1.1);
+    const yMax = Math.max(1, (d3.max(data, (d) => Math.max(d.full, d.unload, d.noload)) || 1) * 1.15);
     const y = d3.scaleLinear().domain([0, yMax]).range([height - margin.bottom, margin.top]);
 
     const colorMap = { full: '#00ac86', unload: '#f59e0b', noload: '#ef4444' };
@@ -714,7 +830,7 @@ export default function CompressorAnalyze() {
       ['full', 'unload', 'noload'].forEach((key) => {
         if (d[key] <= 0) return;
         svg.append('rect')
-          .attr('x', x0(d.label) + x1(key))
+          .attr('x', x0(d.id) + x1(key))
           .attr('y', y(d[key]))
           .attr('width', x1.bandwidth())
           .attr('height', y(0) - y(d[key]))
@@ -723,7 +839,10 @@ export default function CompressorAnalyze() {
       });
     });
 
-    const xAxis = d3.axisBottom(x0);
+    const xAxis = d3.axisBottom(x0).tickFormat((id) => {
+      const item = data[Number(id)];
+      return item ? item.label : id;
+    });
     svg.append('g')
       .attr('transform', `translate(0, ${height - margin.bottom})`)
       .call(xAxis)
@@ -771,19 +890,20 @@ export default function CompressorAnalyze() {
     svg.attr('viewBox', `0 0 ${width} ${height}`);
 
     const data = flowReport.channels.map((ch, idx) => ({
-      label: ch.name.length > 18 ? ch.name.slice(0, 18) + '...' : ch.name,
+      id: String(idx),
+      label: ch.name.length > 18 ? `${ch.name.slice(0, 9)}…${ch.name.slice(-8)}` : ch.name,
       value: ch.totalAirDelivery,
       color: CHART_COLORS[idx % CHART_COLORS.length],
     }));
     if (data.length === 0) return;
 
-    const x = d3.scaleBand().domain(data.map((d) => d.label)).range([margin.left, width - margin.right]).padding(0.25);
+    const x = d3.scaleBand().domain(data.map((d) => d.id)).range([margin.left, width - margin.right]).padding(0.25);
     const yMax = Math.max(1, (d3.max(data, (d) => d.value) || 1) * 1.15);
     const y = d3.scaleLinear().domain([0, yMax]).range([height - margin.bottom, margin.top]);
 
     data.forEach((d) => {
       svg.append('rect')
-        .attr('x', x(d.label))
+        .attr('x', x(d.id))
         .attr('y', y(d.value))
         .attr('width', x.bandwidth())
         .attr('height', Math.max(0, y(0) - y(d.value)))
@@ -793,7 +913,7 @@ export default function CompressorAnalyze() {
 
     svg.append('g')
       .attr('transform', `translate(0, ${height - margin.bottom})`)
-      .call(d3.axisBottom(x))
+      .call(d3.axisBottom(x).tickFormat((id) => (data[Number(id)] ? data[Number(id)].label : id)))
       .selectAll('text')
       .attr('transform', 'rotate(-20)')
       .style('text-anchor', 'end')
@@ -844,7 +964,36 @@ export default function CompressorAnalyze() {
     );
   };
 
-  // ── Empty File State ───────────────────────────────────────────────────────
+  const handleExportPdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const prefix = analyzeMode === 'flow'
+        ? 'S4A_Flow_Report'
+        : analyzeMode === 'system'
+          ? 'S4A_System_Report'
+          : 'S4A_Compressor_Report';
+      const res = await exportReportToPdf(reportContentRef.current, prefix);
+      if (res && res.method === 'tauri-pdf' && res.saved) {
+        notifyApp(
+          intl.get('COMP_EXPORT_PDF') || 'Export PDF',
+          res.path ? `Saved PDF: ${res.path}` : 'PDF exported successfully.',
+          'success'
+        );
+      }
+    } catch (err) {
+      console.error('[CompressorAnalyze] PDF export failed:', err);
+      notifyApp(
+        intl.get('COMP_EXPORT_PDF') || 'Export PDF',
+        err?.message || String(err),
+        'error'
+      );
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  // ── Render ──
 
   if (!TestAPI.isFileLoaded || !TestAPI.isFileLoaded()) {
     return (
@@ -1178,6 +1327,32 @@ export default function CompressorAnalyze() {
             value={leakThreshold}
             onChange={(e) => setLeakThreshold(parseFloat(e.target.value) || 0)}
           />
+          <button
+            type="button"
+            onClick={handleCalibrateInGraphicView}
+            style={{
+              width: '100%',
+              marginTop: '6px',
+              padding: '7px 10px',
+              background: '#f8fafc',
+              color: '#00ac86',
+              border: '1px solid rgba(0, 172, 134, 0.45)',
+              borderRadius: '6px',
+              fontSize: '12px',
+              fontWeight: 700,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            <span>{intl.get('COMP_CALIBRATE_IN_GRAPHIC_VIEW') || 'Calibrate in Graphic View'}</span>
+          </button>
         </div>
 
         {analyzeMode !== 'flow' && (
@@ -1265,7 +1440,7 @@ export default function CompressorAnalyze() {
             </div>
           </div>
         ) : activeReportReady ? (
-          <div className="analyze-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div ref={reportContentRef} className="analyze-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
             {/* Report Header */}
             <div className="report-header screen-only" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div className="report-title-section" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -1276,34 +1451,56 @@ export default function CompressorAnalyze() {
                   {reportSubtitleText}
                 </p>
               </div>
-              <button
-                className="export-pdf-btn"
-                onClick={() => window.print()}
-                style={{
-                  background: 'linear-gradient(135deg, #00ac86 0%, #007d61 100%)',
-                  color: '#ffffff',
-                  border: 'none',
-                  padding: '10px 20px',
-                  borderRadius: '8px',
-                  fontSize: '13px',
-                  fontWeight: '700',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  boxShadow: '0 4px 12px rgba(0, 172, 134, 0.2)',
-                  transition: 'all 0.2s ease',
-                }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                  <polyline points="14 2 14 8 20 8"></polyline>
-                  <line x1="16" y1="13" x2="8" y2="13"></line>
-                  <line x1="16" y1="17" x2="8" y2="17"></line>
-                  <polyline points="10 9 9 9 8 9"></polyline>
-                </svg>
-                {intl.get('COMP_EXPORT_PDF') || 'Export PDF'}
-              </button>
+              <div className="report-header-actions">
+                {analyzeMode !== 'flow' && (
+                  <div className="report-view-toggle" role="group" aria-label={intl.get('COMP_REPORT_VIEW_MODE') || 'Report Detail Level'}>
+                    <button
+                      type="button"
+                      className={`report-view-toggle-btn ${reportDetailMode === 'compact' ? 'active' : ''}`}
+                      onClick={() => setReportDetailMode('compact')}
+                    >
+                      {intl.get('COMP_VIEW_COMPACT') || 'Compact View'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`report-view-toggle-btn ${reportDetailMode === 'detailed' ? 'active' : ''}`}
+                      onClick={() => setReportDetailMode('detailed')}
+                    >
+                      {intl.get('COMP_VIEW_FULL_CAA') || 'Full CAA Details'}
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="export-pdf-btn"
+                  onClick={handleExportPdf}
+                  disabled={exportingPdf}
+                  style={{
+                    background: 'linear-gradient(135deg, #00ac86 0%, #007d61 100%)',
+                    color: '#ffffff',
+                    border: 'none',
+                    padding: '10px 20px',
+                    borderRadius: '8px',
+                    fontSize: '13px',
+                    fontWeight: '700',
+                    cursor: exportingPdf ? 'wait' : 'pointer',
+                    opacity: exportingPdf ? 0.75 : 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    boxShadow: '0 4px 12px rgba(0, 172, 134, 0.2)',
+                    transition: 'all 0.2s ease',
+                  }}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="16" y1="13" x2="8" y2="13"></line>
+                    <line x1="16" y1="17" x2="8" y2="17"></line>
+                    <polyline points="10 9 9 9 8 9"></polyline>
+                  </svg>
+                  {exportingPdf ? 'Exporting...' : (intl.get('COMP_EXPORT_PDF') || 'Export PDF')}
+                </button>
+              </div>
             </div>
 
             {/* Print Header */}
@@ -1641,8 +1838,14 @@ export default function CompressorAnalyze() {
                         <tr>
                           <td><strong>{intl.get('COMP_AIR_UNIT_COST') || `Cost per ${systemResult.consumptionUnit}`}</strong></td>
                           <td className="mono-num">{fmtCost(systemResult.costPerVolumeUnit)}/{systemResult.consumptionUnit}</td>
+                          <td><strong>{intl.get('COMP_VALID_RECORD_TIME') || 'Valid Record Time'}</strong></td>
+                          <td className="mono-num">{fmtHrs(systemResult.validHours)}</td>
+                        </tr>
+                        <tr>
                           <td><strong>{intl.get('COMP_NUMBER_OF_COMPRESSORS') || 'Number of Compressors'}</strong></td>
                           <td className="mono-num">{systemResult.numCompressorsSelected} / {systemResult.numCompressors}</td>
+                          <td></td>
+                          <td></td>
                         </tr>
                         <tr style={{ borderTop: '1.5px solid #cbd5e1' }}>
                           <td><strong>{intl.get('COMP_AVERAGE_LEAKAGE') || 'Average Leakage'}</strong></td>
@@ -1694,123 +1897,409 @@ export default function CompressorAnalyze() {
                   </div>
                 </div>
 
-                {/* Per-Compressor Table */}
-                <div className="table-card">
-                  <h4 className="card-title">{intl.get('COMP_COMPRESSOR_DETAILS') || 'Compressor Details'}</h4>
-                  <div className="report-table-wrapper">
-                    <table className="report-table">
-                      <thead>
-                        <tr>
-                          <th>{intl.get('COMP_TH_COMPRESSOR') || 'Compressor'}</th>
-                          <th>{intl.get('COMP_TH_TYPE') || 'Type'}</th>
-                          <th>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</th>
-                          <th>{intl.get('COMP_TH_FULL_PCT') || 'Full (%)'}</th>
-                          <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
-                          <th>{intl.get('COMP_TH_UNLOAD_PCT') || 'Unload (%)'}</th>
-                          <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
-                          <th>{intl.get('COMP_TH_TOTAL_H') || 'Total (h)'}</th>
-                          <th>{intl.get('COMP_TH_STARTS') || 'Starts (#)'}</th>
-                          <th>{intl.get('COMP_TH_CYCLES') || 'Cycles (#)'}</th>
-                          <th>{intl.get('COMP_TH_ENERGY_KWH') || 'Energy (kWh)'}</th>
-                          <th>{`${intl.get('COMP_TOTAL_COST') || 'Cost'} (${currency})`}</th>
-                          <th>{`${intl.get('COMP_MAX_FLOW') || 'Max Flow'} (${systemResult.flowUnit})`}</th>
-                          <th>{`${intl.get('COMP_TH_AVG_FLOW') || 'Avg Flow'} (${systemResult.flowUnit})`}</th>
-                          <th>{`${intl.get('COMP_TH_SPEC_POWER') || 'Spec. Power'} (kWh/${systemResult.consumptionUnit})`}</th>
-                          {showCO2 && <th>{intl.get('COMP_TH_CO2_KG') || 'CO₂ (kg)'}</th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedComps.map((c, i) => (
-                          <tr key={i}>
-                            <td><strong>{c.Description}</strong></td>
-                            <td>{c.Type === COMPRESSOR_TYPE_VARIABLE_FREQUENCY ? 'VF' : 'L/U'}</td>
-                            <td className="mono-num">{fmtHrs(c.FullLoadHours)}</td>
-                            <td className="mono-num">{fmtPct(c.FullLoadPercentageMeasurementInterval)}</td>
-                            <td className="mono-num">{fmtHrs(c.UnLoadHours)}</td>
-                            <td className="mono-num">{fmtPct(c.UnLoadPercentageMeasurementInterval)}</td>
-                            <td className="mono-num">{fmtHrs(c.NoLoadHours)}</td>
-                            <td className="mono-num">{fmtHrs(c.TotalHours)}</td>
-                            <td className="mono-num">{fmt(c.NumStarts, 0)}</td>
-                            <td className="mono-num">{fmt(c.NumOfLoad_UnloadChanges, 0)}</td>
-                            <td className="mono-num">{fmtKwh(c.TotalEnergyConsumption)}</td>
-                            <td className="mono-num">{fmtCost(c.TotalCost)}</td>
-                            <td className="mono-num">{fmtFlow(c.MaxFlow)}</td>
-                            <td className="mono-num">{fmtFlow(c.AverageFlow)}</td>
-                            <td className="mono-num">{fmt(c.SpecificPower, 4)}</td>
-                            {showCO2 && <td className="mono-num">{fmt(c.CO2Emmision, 2)}</td>}
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr className="footer-total-row">
-                          <td><strong>{intl.get('COMP_TOTAL') || 'Total'}</strong></td>
-                          <td></td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.FullLoadHours, 0))}</td>
-                          <td></td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHours, 0))}</td>
-                          <td></td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHours, 0))}</td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.TotalHours, 0))}</td>
-                          <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumStarts, 0), 0)}</td>
-                          <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChanges, 0), 0)}</td>
-                          <td className="mono-num">{fmtKwh(systemResult.totalEnergyConsumption)}</td>
-                          <td className="mono-num">{fmtCost(systemResult.totalCost)}</td>
-                          <td className="mono-num">{fmtFlow(systemResult.maxFlow)}</td>
-                          <td className="mono-num">{fmtFlow(systemResult.averageFlow)}</td>
-                          <td className="mono-num">{fmt(systemResult.specificPower, 4)}</td>
-                          {showCO2 && <td className="mono-num">{fmt(systemResult.totalCO2Emmision, 2)}</td>}
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                </div>
+                {/* Per-Compressor & 1-Year Projection Tables (Compact OR Full CAA Breakdown) */}
+                {reportDetailMode === 'detailed' ? (
+                  <>
+                    {/* Full CAA Breakdown — Measurement Period (transposed: rows = metrics, cols = compressors + Total) */}
+                    <div className="table-card">
+                      <h4 className="card-title">{intl.get('COMP_FULL_CAA_PERIOD_TITLE') || 'Full CAA Breakdown — Measurement Period'}</h4>
+                      <div className="report-table-wrapper">
+                        <table className="report-table caa-detail-table">
+                          <thead>
+                            <tr>
+                              <th>{intl.get('COMP_TH_PARAMETER') || 'Parameter'}</th>
+                              {selectedComps.map((c, i) => (
+                                <th key={i}>{c.Description}</th>
+                              ))}
+                              <th className="caa-total-col">{intl.get('COMP_TOTAL') || 'Total'}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <td><strong>{intl.get('COMP_TH_TYPE') || 'Type'}</strong></td>
+                              {selectedComps.map((c, i) => (
+                                <td key={i}>{c.Type === COMPRESSOR_TYPE_VARIABLE_FREQUENCY ? 'VF' : 'L/U'}</td>
+                              ))}
+                              <td className="caa-total-col">—</td>
+                            </tr>
+                            <tr>
+                              <td><strong>{intl.get('COMP_VALID_RECORD_TIME') || 'Valid Record Time'}</strong></td>
+                              {selectedComps.map((c, i) => (
+                                <td key={i} className="mono-num">{fmtHrs(c.TotalHours)}</td>
+                              ))}
+                              <td className="mono-num caa-total-col">{fmtHrs(systemResult.validHours)}</td>
+                            </tr>
 
-                {/* 1-Year Projection Table */}
-                <div className="table-card">
-                  <h4 className="card-title">{intl.get('COMP_1YR_PROJECTION') || '1-Year Projection'}</h4>
-                  <div className="report-table-wrapper">
-                    <table className="report-table">
-                      <thead>
-                        <tr>
-                          <th>{intl.get('COMP_TH_COMPRESSOR') || 'Compressor'}</th>
-                          <th>{intl.get('COMP_TH_ENERGY_KWH') || 'Energy (kWh)'}</th>
-                          <th>{`${intl.get('COMP_TOTAL_COST') || 'Cost'} (${currency})`}</th>
-                          <th>{`${intl.get('COMP_TOTAL_AIR_DELIVERY_1YR') || 'Air Delivery (1 yr)'} (${systemResult.consumptionUnit})`}</th>
-                          <th>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</th>
-                          <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
-                          <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
-                          {showCO2 && <th>{intl.get('COMP_TH_CO2_KG') || 'CO₂ (kg)'}</th>}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedComps.map((c, i) => (
-                          <tr key={i}>
-                            <td><strong>{c.Description}</strong></td>
-                            <td className="mono-num">{fmtKwh(c.TotalEnergyConsumptionOneYear)}</td>
-                            <td className="mono-num">{fmtCost(c.TotalCostOneYear)}</td>
-                            <td className="mono-num">{fmt(c.TotalAirDeliveryAmountOneYear, 0)}</td>
-                            <td className="mono-num">{fmtHrs(c.FullLoadHoursOneYear)}</td>
-                            <td className="mono-num">{fmtHrs(c.UnLoadHoursOneYear)}</td>
-                            <td className="mono-num">{fmtHrs(c.NoLoadHoursOneYear)}</td>
-                            {showCO2 && <td className="mono-num">{fmt(c.CO2EmmisionOneYear, 2)}</td>}
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr className="footer-total-row">
-                          <td><strong>{intl.get('COMP_TOTAL') || 'Total'}</strong></td>
-                          <td className="mono-num">{fmtKwh(systemResult.totalEnergyConsumptionOneYear)}</td>
-                          <td className="mono-num">{fmtCost(systemResult.totalCostOneYear)}</td>
-                          <td className="mono-num">{fmt(systemResult.totalAirDeliveryOneYear, 0)}</td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.FullLoadHoursOneYear, 0))}</td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHoursOneYear, 0))}</td>
-                          <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHoursOneYear, 0))}</td>
-                          {showCO2 && <td className="mono-num">{fmt(systemResult.totalCO2EmmisionOneYear, 2)}</td>}
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                </div>
+                            <tr className="caa-section-row">
+                              <td colSpan={selectedComps.length + 2}>{intl.get('COMP_SEC_OPERATING_TIME') || 'Operating Time & Cycles'}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.FullLoadHours)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(systemResult.totalFullLoadHours)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_FULL_PCT') || 'Full (%)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtPct(c.FullLoadPercentageMeasurementInterval)}</td>)}
+                              <td className="mono-num caa-total-col">—</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.UnLoadHours)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(systemResult.totalUnLoadHours)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_UNLOAD_PCT') || 'Unload (%)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtPct(c.UnLoadPercentageMeasurementInterval)}</td>)}
+                              <td className="mono-num caa-total-col">—</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.NoLoadHours)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(systemResult.totalNoLoadHours)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_NO_LOAD_PCT') || 'No Load (%)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtPct(c.NoLoadPercentageMeasurementInterval)}</td>)}
+                              <td className="mono-num caa-total-col">—</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_STARTS') || 'Starts (#)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.NumStarts, 0)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(selectedComps.reduce((s, c) => s + c.NumStarts, 0), 0)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_CYCLES') || 'Cycles (#)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.NumOfLoad_UnloadChanges, 0)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChanges, 0), 0)}</td>
+                            </tr>
+
+                            <tr className="caa-section-row">
+                              <td colSpan={selectedComps.length + 2}>{intl.get('COMP_SEC_ENERGY_COST') || 'Energy Consumption & Cost Breakdown'}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_FULL_LOAD_ENERGY') || 'Full Load Energy (kWh)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.FullLoadEnergyConsumption)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalFullLoadEnergy)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_UNLOAD_ENERGY') || 'Unload Energy (kWh)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.UnLoadEnergyConsumption)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalUnLoadEnergy)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_NO_LOAD_ENERGY') || 'No Load Energy (kWh)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.NoLoadEnergyConsumption)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalNoLoadEnergy)}</td>
+                            </tr>
+                            <tr className="caa-highlight-row">
+                              <td>{intl.get('COMP_TOTAL_ENERGY') || 'Total Energy'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.TotalEnergyConsumption)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalEnergyConsumption)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_FULL_LOAD_COST') || 'Full Load Cost'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.FullLoadEnergyCost)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.totalFullLoadCost)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_UNLOAD_COST') || 'Unload Cost'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.UnLoadEnergyCost)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.totalUnLoadCost)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_NO_LOAD_COST') || 'No Load Cost'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.NoLoadEnergyCost)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.totalNoLoadCost)}</td>
+                            </tr>
+                            <tr className="caa-highlight-row">
+                              <td>{intl.get('COMP_TOTAL_COST') || 'Total Cost'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.TotalCost)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.totalCost)}</td>
+                            </tr>
+
+                            <tr className="caa-section-row">
+                              <td colSpan={selectedComps.length + 2}>{intl.get('COMP_SEC_AIR_EFFICIENCY') || 'Air Delivery & Efficiency'}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_MAX_FLOW') || 'Max Flow'} (${systemResult.flowUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.MaxFlow)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.maxFlow)}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'} (${systemResult.flowUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.AverageFlow)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.averageFlow)}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_TOTAL_AIR_DELIVERY') || 'Total Air Delivery'} (${systemResult.consumptionUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.TotalAirDeliveryAmount, 1)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(systemResult.totalAirDelivery, 1)}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_TH_SPEC_POWER') || 'Spec. Power'} (kWh/${systemResult.consumptionUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.SpecificPower, 4)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(systemResult.specificPower, 4)}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_AIR_UNIT_COST') || 'Air Unit Cost'} (${currency}/${systemResult.consumptionUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.AirUnitCost)}/{systemResult.consumptionUnit}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.costPerVolumeUnit)}/{systemResult.consumptionUnit}</td>
+                            </tr>
+                            {showCO2 && (
+                              <tr>
+                                <td>{intl.get('COMP_TOTAL_CO2') || 'Total CO₂'}</td>
+                                {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.CO2Emmision, 2)} kg</td>)}
+                                <td className="mono-num caa-total-col">{fmt(systemResult.totalCO2Emmision, 2)} kg</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Full CAA Breakdown — 1-Year Cumulative Projection */}
+                    <div className="table-card">
+                      <h4 className="card-title">{intl.get('COMP_FULL_CAA_1YR_TITLE') || 'Full CAA Breakdown — 1-Year Projection'}</h4>
+                      <div className="report-table-wrapper">
+                        <table className="report-table caa-detail-table">
+                          <thead>
+                            <tr>
+                              <th>{intl.get('COMP_TH_PARAMETER') || 'Parameter'}</th>
+                              {selectedComps.map((c, i) => (
+                                <th key={i}>{c.Description}</th>
+                              ))}
+                              <th className="caa-total-col">{intl.get('COMP_TOTAL') || 'Total'}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <td>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.FullLoadHoursOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(selectedComps.reduce((s, c) => s + c.FullLoadHoursOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.UnLoadHoursOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHoursOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.NoLoadHoursOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHoursOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_STARTS_1YR') || 'Starts (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.NumStartsOneYear, 0)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(selectedComps.reduce((s, c) => s + c.NumStartsOneYear, 0), 0)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_CYCLES_1YR') || 'Load/Unload Cycles (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.NumOfLoad_UnloadChangesOneYear, 0)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChangesOneYear, 0), 0)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_FULL_LOAD_ENERGY_1YR') || 'Full Load Energy (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.FullLoadEnergyConsumptionOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(selectedComps.reduce((s, c) => s + c.FullLoadEnergyConsumptionOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_UNLOAD_ENERGY_1YR') || 'Unload Energy (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.UnLoadEnergyConsumptionOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(selectedComps.reduce((s, c) => s + c.UnLoadEnergyConsumptionOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_NO_LOAD_ENERGY_1YR') || 'No Load Energy (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.NoLoadEnergyConsumptionOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(selectedComps.reduce((s, c) => s + c.NoLoadEnergyConsumptionOneYear, 0))}</td>
+                            </tr>
+                            <tr className="caa-highlight-row">
+                              <td>{intl.get('COMP_TOTAL_ENERGY_1YR') || 'Total Energy (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.TotalEnergyConsumptionOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalEnergyConsumptionOneYear)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_FULL_LOAD_COST_1YR') || 'Full Load Cost (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.FullLoadEnergyCostOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(selectedComps.reduce((s, c) => s + c.FullLoadEnergyCostOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_UNLOAD_COST_1YR') || 'Unload Cost (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.UnLoadEnergyCostOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(selectedComps.reduce((s, c) => s + c.UnLoadEnergyCostOneYear, 0))}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_NO_LOAD_COST_1YR') || 'No Load Cost (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.NoLoadEnergyCostOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(selectedComps.reduce((s, c) => s + c.NoLoadEnergyCostOneYear, 0))}</td>
+                            </tr>
+                            <tr className="caa-highlight-row">
+                              <td>{intl.get('COMP_TOTAL_COST_1YR') || 'Total Cost (1 yr)'}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.TotalCostOneYear)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtCost(systemResult.totalCostOneYear)}</td>
+                            </tr>
+                            <tr>
+                              <td>{`${intl.get('COMP_TOTAL_AIR_DELIVERY_1YR') || 'Total Air Delivery (1 yr)'} (${systemResult.consumptionUnit})`}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.TotalAirDeliveryAmountOneYear, 0)}</td>)}
+                              <td className="mono-num caa-total-col">{fmt(systemResult.totalAirDeliveryOneYear, 0)}</td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_TOTAL_LEAKAGE_1YR') || 'Total Leakage (1 yr)'}</td>
+                              {selectedComps.map((_, i) => <td key={i} className="mono-num">—</td>)}
+                              <td className="mono-num caa-total-col">
+                                {analyzeMode === 'system' && systemComparison
+                                  ? (systemComparison.hasLeakBaseline ? `${fmt(systemComparison.totalLeakageOneYear, 1)} ${systemComparison.consumptionUnit}` : NO_LEAK_DASH)
+                                  : (systemResult.hasLeakBaseline ? `${fmt(systemResult.totalLeakageOneYear, 1)} ${systemResult.consumptionUnit}` : NO_LEAK_DASH)}
+                              </td>
+                            </tr>
+                            <tr>
+                              <td>{intl.get('COMP_LEAKAGE_COST_1YR') || 'Leakage Cost (1 yr)'}</td>
+                              {selectedComps.map((_, i) => <td key={i} className="mono-num">—</td>)}
+                              <td className="mono-num caa-total-col">
+                                {analyzeMode === 'system' && systemComparison
+                                  ? (systemComparison.hasLeakBaseline ? fmtCost(systemComparison.leakageCostOneYear) : NO_LEAK_DASH)
+                                  : (systemResult.hasLeakBaseline ? fmtCost(systemResult.leakageCostOneYear) : NO_LEAK_DASH)}
+                              </td>
+                            </tr>
+                            {showCO2 && (
+                              <tr>
+                                <td>{intl.get('COMP_TOTAL_CO2_1YR') || 'Total CO₂ (1 yr)'}</td>
+                                {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmt(c.CO2EmmisionOneYear, 2)} kg</td>)}
+                                <td className="mono-num caa-total-col">{fmt(systemResult.totalCO2EmmisionOneYear, 2)} kg</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {/* Compact Per-Compressor Table */}
+                    <div className="table-card">
+                      <h4 className="card-title">{intl.get('COMP_COMPRESSOR_DETAILS') || 'Compressor Details'}</h4>
+                      <div className="report-table-wrapper">
+                        <table className="report-table">
+                          <thead>
+                            <tr>
+                              <th>{intl.get('COMP_TH_COMPRESSOR') || 'Compressor'}</th>
+                              <th>{intl.get('COMP_TH_TYPE') || 'Type'}</th>
+                              <th>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</th>
+                              <th>{intl.get('COMP_TH_FULL_PCT') || 'Full (%)'}</th>
+                              <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
+                              <th>{intl.get('COMP_TH_UNLOAD_PCT') || 'Unload (%)'}</th>
+                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
+                              <th>{intl.get('COMP_TH_TOTAL_H') || 'Total (h)'}</th>
+                              <th>{intl.get('COMP_TH_STARTS') || 'Starts (#)'}</th>
+                              <th>{intl.get('COMP_TH_CYCLES') || 'Cycles (#)'}</th>
+                              <th>{intl.get('COMP_TH_ENERGY_KWH') || 'Energy (kWh)'}</th>
+                              <th>{`${intl.get('COMP_TOTAL_COST') || 'Cost'} (${currency})`}</th>
+                              <th>{`${intl.get('COMP_MAX_FLOW') || 'Max Flow'} (${systemResult.flowUnit})`}</th>
+                              <th>{`${intl.get('COMP_TH_AVG_FLOW') || 'Avg Flow'} (${systemResult.flowUnit})`}</th>
+                              <th>{`${intl.get('COMP_TH_SPEC_POWER') || 'Spec. Power'} (kWh/${systemResult.consumptionUnit})`}</th>
+                              {showCO2 && <th>{intl.get('COMP_TH_CO2_KG') || 'CO₂ (kg)'}</th>}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {selectedComps.map((c, i) => (
+                              <tr key={i}>
+                                <td><strong>{c.Description}</strong></td>
+                                <td>{c.Type === COMPRESSOR_TYPE_VARIABLE_FREQUENCY ? 'VF' : 'L/U'}</td>
+                                <td className="mono-num">{fmtHrs(c.FullLoadHours)}</td>
+                                <td className="mono-num">{fmtPct(c.FullLoadPercentageMeasurementInterval)}</td>
+                                <td className="mono-num">{fmtHrs(c.UnLoadHours)}</td>
+                                <td className="mono-num">{fmtPct(c.UnLoadPercentageMeasurementInterval)}</td>
+                                <td className="mono-num">{fmtHrs(c.NoLoadHours)}</td>
+                                <td className="mono-num">{fmtHrs(c.TotalHours)}</td>
+                                <td className="mono-num">{fmt(c.NumStarts, 0)}</td>
+                                <td className="mono-num">{fmt(c.NumOfLoad_UnloadChanges, 0)}</td>
+                                <td className="mono-num">{fmtKwh(c.TotalEnergyConsumption)}</td>
+                                <td className="mono-num">{fmtCost(c.TotalCost)}</td>
+                                <td className="mono-num">{fmtFlow(c.MaxFlow)}</td>
+                                <td className="mono-num">{fmtFlow(c.AverageFlow)}</td>
+                                <td className="mono-num">{fmt(c.SpecificPower, 4)}</td>
+                                {showCO2 && <td className="mono-num">{fmt(c.CO2Emmision, 2)}</td>}
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot>
+                            <tr className="footer-total-row">
+                              <td><strong>{intl.get('COMP_TOTAL') || 'Total'}</strong></td>
+                              <td></td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.FullLoadHours, 0))}</td>
+                              <td></td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHours, 0))}</td>
+                              <td></td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHours, 0))}</td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.TotalHours, 0))}</td>
+                              <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumStarts, 0), 0)}</td>
+                              <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChanges, 0), 0)}</td>
+                              <td className="mono-num">{fmtKwh(systemResult.totalEnergyConsumption)}</td>
+                              <td className="mono-num">{fmtCost(systemResult.totalCost)}</td>
+                              <td className="mono-num">{fmtFlow(systemResult.maxFlow)}</td>
+                              <td className="mono-num">{fmtFlow(systemResult.averageFlow)}</td>
+                              <td className="mono-num">{fmt(systemResult.specificPower, 4)}</td>
+                              {showCO2 && <td className="mono-num">{fmt(systemResult.totalCO2Emmision, 2)}</td>}
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Compact 1-Year Projection Table */}
+                    <div className="table-card">
+                      <h4 className="card-title">{intl.get('COMP_1YR_PROJECTION') || '1-Year Projection'}</h4>
+                      <div className="report-table-wrapper">
+                        <table className="report-table">
+                          <thead>
+                            <tr>
+                              <th>{intl.get('COMP_TH_COMPRESSOR') || 'Compressor'}</th>
+                              <th>{intl.get('COMP_TH_ENERGY_KWH') || 'Energy (kWh)'}</th>
+                              <th>{`${intl.get('COMP_TOTAL_COST') || 'Cost'} (${currency})`}</th>
+                              <th>{`${intl.get('COMP_TOTAL_AIR_DELIVERY_1YR') || 'Air Delivery (1 yr)'} (${systemResult.consumptionUnit})`}</th>
+                              <th>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</th>
+                              <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
+                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
+                              <th>{intl.get('COMP_STARTS_1YR') || 'Starts (1 yr)'}</th>
+                              <th>{intl.get('COMP_CYCLES_1YR') || 'Cycles (1 yr)'}</th>
+                              {showCO2 && <th>{intl.get('COMP_TH_CO2_KG') || 'CO₂ (kg)'}</th>}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {selectedComps.map((c, i) => (
+                              <tr key={i}>
+                                <td><strong>{c.Description}</strong></td>
+                                <td className="mono-num">{fmtKwh(c.TotalEnergyConsumptionOneYear)}</td>
+                                <td className="mono-num">{fmtCost(c.TotalCostOneYear)}</td>
+                                <td className="mono-num">{fmt(c.TotalAirDeliveryAmountOneYear, 0)}</td>
+                                <td className="mono-num">{fmtHrs(c.FullLoadHoursOneYear)}</td>
+                                <td className="mono-num">{fmtHrs(c.UnLoadHoursOneYear)}</td>
+                                <td className="mono-num">{fmtHrs(c.NoLoadHoursOneYear)}</td>
+                                <td className="mono-num">{fmt(c.NumStartsOneYear, 0)}</td>
+                                <td className="mono-num">{fmt(c.NumOfLoad_UnloadChangesOneYear, 0)}</td>
+                                {showCO2 && <td className="mono-num">{fmt(c.CO2EmmisionOneYear, 2)}</td>}
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot>
+                            <tr className="footer-total-row">
+                              <td><strong>{intl.get('COMP_TOTAL') || 'Total'}</strong></td>
+                              <td className="mono-num">{fmtKwh(systemResult.totalEnergyConsumptionOneYear)}</td>
+                              <td className="mono-num">{fmtCost(systemResult.totalCostOneYear)}</td>
+                              <td className="mono-num">{fmt(systemResult.totalAirDeliveryOneYear, 0)}</td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.FullLoadHoursOneYear, 0))}</td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHoursOneYear, 0))}</td>
+                              <td className="mono-num">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHoursOneYear, 0))}</td>
+                              <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumStartsOneYear, 0), 0)}</td>
+                              <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChangesOneYear, 0), 0)}</td>
+                              {showCO2 && <td className="mono-num">{fmt(systemResult.totalCO2EmmisionOneYear, 2)}</td>}
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+                  </>
+                )}
               </>
             )}
           </div>

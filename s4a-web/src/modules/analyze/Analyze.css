@@ -388,6 +388,79 @@
   gap: 12px;
 }
 
+/* Report Compact / Full CAA Detail View Switcher */
+.report-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.report-view-toggle {
+  display: inline-flex;
+  background: #e2e8f0;
+  padding: 3px;
+  border-radius: 8px;
+  gap: 2px;
+}
+
+.report-view-toggle-btn {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.report-view-toggle-btn:hover {
+  color: #0f172a;
+}
+
+.report-view-toggle-btn.active {
+  background: #ffffff;
+  color: #00ac86;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+/* CAA Full Breakdown Table Section Rows */
+.analyze-main-content .report-table-wrapper {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 4px;
+}
+
+.caa-detail-table th:first-child,
+.caa-detail-table td:first-child {
+  min-width: 210px;
+  text-align: left;
+}
+
+.caa-detail-table .caa-section-row td {
+  background: #f1f5f9;
+  color: #0f172a;
+  font-weight: 800;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.caa-detail-table .caa-highlight-row td {
+  background: #f8fafc;
+  font-weight: 700;
+}
+
+.caa-detail-table .caa-total-col {
+  background: rgba(0, 172, 134, 0.05);
+  font-weight: 700;
+}
+
 /* Empty state */
 .empty-state-container {
   display: flex;
@@ -465,24 +538,41 @@
   .table-card {
     page-break-inside: avoid;
     box-shadow: none !important;
-    border: 1px solid #cbd5e1 !important;
-    margin-bottom: 20px;
+    border: 1px solid #94a3b8 !important;
+    border-radius: 0 !important;
+    padding: 8px 10px !important;
+    margin-bottom: 12px;
     width: 100% !important;
     box-sizing: border-box;
+  }
+
+  .metrics-grid {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  .metric-card {
+    border-radius: 0 !important;
+    padding: 6px 10px !important;
+    box-shadow: none !important;
+    border: 1px solid #94a3b8 !important;
   }
 
   .charts-row {
     display: flex !important;
     flex-direction: row !important;
     flex-wrap: nowrap !important;
-    gap: 16px !important;
+    gap: 10px !important;
     width: 100% !important;
-    margin-bottom: 20px !important;
+    margin-bottom: 12px !important;
   }
 
   .charts-row .chart-card {
     box-shadow: none !important;
-    border: 1px solid #cbd5e1 !important;
+    border: 1px solid #94a3b8 !important;
+    border-radius: 0 !important;
+    padding: 8px 10px !important;
     box-sizing: border-box !important;
     margin-bottom: 0 !important;
     page-break-inside: avoid !important;

@@ -36,7 +36,7 @@ class LineChart extends Component {
   }
 
   render() {
-    const { chartController } = this.props;
+    const { chartController, svgOverlay = null } = this.props;
     const isLoaded = this.state.fileLoaded || (TestAPI.isFileLoaded && TestAPI.isFileLoaded());
     const placeholderText = isLoaded
       ? (intl.get('GV_NO_CHANNEL_SELECTED') || 'No channel selected')
@@ -48,6 +48,7 @@ class LineChart extends Component {
           <AxisSeries ref={this.AxisSeriesRef} chartController={ chartController }/>;
           <LegendSvgGroup ref={this.LegendGroupRef} chartController={ chartController} />
           <SplineGroup ref={this.SplineGroupRef} hideTimePeriod={ this.hideTimePeriod } chartController={ chartController }/>;
+          {svgOverlay}
         </svg>
         <TimePeriod ref={this.TimePeriodRef} chartController={ chartController }/>
         <div className="chart-placeholder">
@@ -59,10 +60,10 @@ class LineChart extends Component {
             <ScreenRotationIcon className="landscape-rotate-icon" />
           </div>
           <h3 className="landscape-prompt-title">
-            {intl.get('LANDSCAPE_RECOMMENDED_TITLE') || 'Landscape Mode Recommended'}
+            {intl.get('LANDSCAPE_RECOMMENDED_TITLE') || 'Display Area Too Narrow'}
           </h3>
           <p className="landscape-prompt-desc">
-            {intl.get('LANDSCAPE_RECOMMENDED_DESC') || 'Please rotate your screen to landscape orientation for the best curve viewing experience.'}
+            {intl.get('LANDSCAPE_RECOMMENDED_DESC') || 'The current view is too narrow to display the chart clearly. Please widen the application window, or rotate your device to landscape mode if you are on a phone.'}
           </p>
         </div>
       </div>

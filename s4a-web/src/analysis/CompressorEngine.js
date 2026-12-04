@@ -2,11 +2,12 @@
  * CompressorEngine.js
  *
  * Port of com.cs.canalyzer.structs.Compressor.java
- * Compressor data model and VF parameter calculation.
- * The statistics computation itself lives in LeakEngine.js.
+ * Compressor data model, smart threshold initialization, VFD preset/custom curve
+ * management, config copy, and Power Meter channel deduplication.
  */
 
 import { MOTOR_POWER_LIST, SYSTEM_PRESSURE_LIST, POWER_LIST, AIR_DELIVERY_LIST, INDEX, COSPHI } from './VFConst.js';
+import { isCurrentUnit, isPowerUnit } from './MeasurementUnit.js';
 
 // ── Compressor type constants ────────────────────────────────────────────────
 
@@ -22,6 +23,12 @@ export const STATUS_OK = 1;
 
 export const STATUS_STRING = { 0: 'Not Ready', 1: 'OK' };
 
+// ── CAA threshold & hardware constants ───────────────────────────────────────
+
+export const UNLOAD_THRESHOLD_RATIO = 0.55;
+export const STOP_THRESHOLD_RATIO = 0.1;
+export const POWER_METER_SUBDEVICE_ID = 0x3510; // 13584
+
 // ── Default values ───────────────────────────────────────────────────────────
 
 export const DEFAULTS = {
@@ -35,6 +42,29 @@ export const DEFAULTS = {
   CURRENCY: '\u20AC',
 };
 
+const round2 = (v) => Math.round(v * 100) / 100;
+
+/**
+ * Validate an 8-point Variable Frequency curve (4 power points in kW, 4 air delivery points in m³/min).
+ * Mirrors CAA VFSettingDialog.verifyInput().
+ */
+export function validateVFCurve({
+  powerMin, powerP2, powerP3, powerMax,
+  airMin, airP2, airP3, airMax,
+}) {
+  const vals = [powerMin, powerP2, powerP3, powerMax, airMin, airP2, airP3, airMax];
+  if (vals.some((v) => v == null || !Number.isFinite(Number(v)) || Number(v) <= 0)) {
+    return { valid: false, reason: 'non_positive' };
+  }
+  if (!(powerMin < powerP2 && powerP2 < powerP3 && powerP3 < powerMax)) {
+    return { valid: false, reason: 'power_not_increasing' };
+  }
+  if (!(airMin < airP2 && airP2 < airP3 && airP3 < airMax)) {
+    return { valid: false, reason: 'air_not_increasing' };
+  }
+  return { valid: true };
+}
+
 // ── Compressor data model ────────────────────────────────────────────────────
 
 export class Compressor {
@@ -44,6 +74,14 @@ export class Compressor {
     this.Selected = true;
     this.Description = 'Standard compressor';
     this.Unit = 'A';
+
+    // Explicit channel bindings (decouples electrical input channel from optional flow channel)
+    this.inputChannelId = null;
+    this.flowChannelId = null;
+    this.flowChannelUnit = null;
+    this.pairedCurrentChannelId = null;
+    this.channelMin = 0;
+    this.channelMax = 0;
 
     // ── Measured / calculated statistics (populated by analysis) ──
     this.FullLoadHours = 0;
@@ -70,6 +108,7 @@ export class Compressor {
     this.TotalCost = 0;
 
     this.TotalAirDeliveryAmount = 0;
+    this.TotalAirDeliveryM3 = 0;
     this.MaxFlow = 0;
     this.MinFlow = 0;
     this.AverageFlow = 0;
@@ -151,14 +190,88 @@ export class Compressor {
     this.VFAirDeliveryUnit = 'm\u00B3/min';
     this.VFCosPhi = COSPHI;
     this.VFParameterSet = false;
+    this.VFCustomCurve = false;
 
-    // Power channel
+    // Channel flags
     this.hasPowerChannel = false;
     this.isFlowChannel = false;
     this.yearRatio = 0;
 
     // Initialize VF defaults
     this._initVFVariables();
+  }
+
+  /** Return the primary electrical/input channel ID (supports legacy `Unit` binding). */
+  getInputChannelId() {
+    return this.inputChannelId != null ? this.inputChannelId : this.Unit;
+  }
+
+  /** Bind the primary current/power channel without losing `Unit` compatibility. */
+  setInputChannel(channelId) {
+    this.inputChannelId = channelId;
+    this.Unit = channelId;
+  }
+
+  /**
+   * Initialize Full/Unload/Stop thresholds and nominal currents from channel [min, max].
+   * Mirrors CAA CompressorSettingDialog.addChannels():
+   *   FullLoad = Max - 0.1 * (Max - Min)
+   *   Unload   = 0.55 * FullLoad
+   *   Stop     = 0.10 * Unload
+   */
+  initThresholdsFromRange(minVal, maxVal, isPower = false) {
+    this.channelMin = Number.isFinite(minVal) ? minVal : 0;
+    this.channelMax = Number.isFinite(maxVal) ? maxVal : 0;
+
+    let full;
+    let unload;
+    let stop;
+
+    if (Number.isFinite(maxVal) && maxVal > 0 && (!Number.isFinite(minVal) || maxVal > minVal)) {
+      const lo = Number.isFinite(minVal) ? Math.max(0, minVal) : 0;
+      const span = maxVal - lo;
+      full = Math.max(0.1, round2(maxVal - span * 0.1));
+      unload = round2(full * UNLOAD_THRESHOLD_RATIO);
+      stop = round2(unload * STOP_THRESHOLD_RATIO);
+    } else if (isPower) {
+      full = 15;
+      unload = round2(15 * UNLOAD_THRESHOLD_RATIO);
+      stop = 2;
+    } else {
+      full = 20;
+      unload = 11;
+      stop = 1.1;
+    }
+
+    this.FullLoadCurrentThreshold = full;
+    this.UnLoadCurrentThreshold = unload;
+    this.NoLoadCurrentThreshold = stop;
+
+    this.FullLoadCurrent = full;
+    this.UnLoadCurrent = unload;
+    this.NoLoadCurrent = stop;
+    this.FullLoadCosP = DEFAULTS.FULL_LOAD_COSP;
+    this.UnLoadCosP = DEFAULTS.UN_LOAD_COSP;
+  }
+
+  /**
+   * Update Full Load & Stop thresholds and recompute Unload (55% of Full Load).
+   * Optionally synchronizes nominal CosPhi currents (CAA v3-9).
+   */
+  syncThresholds(fullLoadThreshold, noLoadThreshold, syncNominalCurrents = false) {
+    const full = Math.max(0, Number(fullLoadThreshold) || 0);
+    const unload = round2(full * UNLOAD_THRESHOLD_RATIO);
+    const stop = Math.max(0, Number(noLoadThreshold) || 0);
+
+    this.FullLoadCurrentThreshold = full;
+    this.UnLoadCurrentThreshold = unload;
+    this.NoLoadCurrentThreshold = stop;
+
+    if (syncNominalCurrents) {
+      this.FullLoadCurrent = full;
+      this.UnLoadCurrent = unload;
+      this.NoLoadCurrent = stop;
+    }
   }
 
   /** Reset all statistics fields to zero */
@@ -187,6 +300,7 @@ export class Compressor {
     this.TotalCost = 0;
 
     this.TotalAirDeliveryAmount = 0;
+    this.TotalAirDeliveryM3 = 0;
     this.MaxFlow = 0;
     this.MinFlow = 0;
     this.AverageFlow = 0;
@@ -229,8 +343,8 @@ export class Compressor {
   // ── VF compressor parameter initialization ─────────────────────────────
 
   _initVFVariables() {
-    const motorIdx = 0;  // 22 kW
-    const pressIdx = 0;  // 7.5 bar
+    const motorIdx = Math.max(0, MOTOR_POWER_LIST.indexOf(this.VFMotorPower));
+    const pressIdx = Math.max(0, SYSTEM_PRESSURE_LIST.indexOf(this.VFSystemPressure));
 
     this.VFMotorPower = MOTOR_POWER_LIST[motorIdx];
     this.VFSystemPressure = SYSTEM_PRESSURE_LIST[pressIdx];
@@ -242,15 +356,42 @@ export class Compressor {
     this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[pressIdx][motorIdx][INDEX.P2];
     this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[pressIdx][motorIdx][INDEX.P3];
     this.VFAirDeliveryMax = AIR_DELIVERY_LIST[pressIdx][motorIdx][INDEX.MAX];
+    this.VFCustomCurve = false;
 
     this._calculateVFAmpAndLinearCoefficiency();
+  }
+
+  /** Reset VF 8-point curve to the preset matching current VFMotorPower & VFSystemPressure. */
+  resetVFToPreset() {
+    this._initVFVariables();
+    this.VFParameterSet = true;
+    return true;
+  }
+
+  /** Apply a custom 8-point VF curve if valid, and recompute linear coefficients. */
+  setCustomVFCurve(curve) {
+    const check = validateVFCurve(curve);
+    if (!check.valid) return check;
+
+    this.VFPowerMin = Number(curve.powerMin);
+    this.VFPowerP2 = Number(curve.powerP2);
+    this.VFPowerP3 = Number(curve.powerP3);
+    this.VFPowerMax = Number(curve.powerMax);
+    this.VFAirDeliveryMin = Number(curve.airMin);
+    this.VFAirDeliveryP2 = Number(curve.airP2);
+    this.VFAirDeliveryP3 = Number(curve.airP3);
+    this.VFAirDeliveryMax = Number(curve.airMax);
+    this.VFCustomCurve = true;
+    this.VFParameterSet = true;
+    this._calculateVFAmpAndLinearCoefficiency();
+    return { valid: true };
   }
 
   /** Calculate VF amp values from power: I = P / (√3 × U × cos φ) */
   _calculateVFAmpAndLinearCoefficiency() {
     const sqrt3 = Math.sqrt(3);
-    const U = this.SupplyVoltage;
-    const cosPhi = this.VFCosPhi;
+    const U = this.SupplyVoltage > 0 ? this.SupplyVoltage : DEFAULTS.SUPPLY_VOLTAGE;
+    const cosPhi = this.VFCosPhi > 0 ? this.VFCosPhi : COSPHI;
 
     this.VFAmpMin = (this.VFPowerMin * 1000) / (sqrt3 * U * cosPhi);
     this.VFAmpP2 = (this.VFPowerP2 * 1000) / (sqrt3 * U * cosPhi);
@@ -270,9 +411,12 @@ export class Compressor {
   }
 
   _calculateLinearCoefficiency(xMin, xP2, xP3, xMax) {
-    this.VFLinearCoefficientP2Min = (this.VFAirDeliveryP2 - this.VFAirDeliveryMin) / (xP2 - xMin);
-    this.VFLinearCoefficientP3P2 = (this.VFAirDeliveryP3 - this.VFAirDeliveryP2) / (xP3 - xP2);
-    this.VFLinearCoefficientMaxP3 = (this.VFAirDeliveryMax - this.VFAirDeliveryP3) / (xMax - xP3);
+    const d1 = xP2 - xMin || 1;
+    const d2 = xP3 - xP2 || 1;
+    const d3 = xMax - xP3 || 1;
+    this.VFLinearCoefficientP2Min = (this.VFAirDeliveryP2 - this.VFAirDeliveryMin) / d1;
+    this.VFLinearCoefficientP3P2 = (this.VFAirDeliveryP3 - this.VFAirDeliveryP2) / d2;
+    this.VFLinearCoefficientMaxP3 = (this.VFAirDeliveryMax - this.VFAirDeliveryP3) / d3;
     this.VFLinearCoefficientP2MinA0 = this.VFAirDeliveryP2 - xP2 * this.VFLinearCoefficientP2Min;
     this.VFLinearCoefficientP3P2A0 = this.VFAirDeliveryP3 - xP3 * this.VFLinearCoefficientP3P2;
     this.VFLinearCoefficientMaxP3A0 = this.VFAirDeliveryMax - xMax * this.VFLinearCoefficientMaxP3;
@@ -295,6 +439,8 @@ export class Compressor {
     this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[pi][idx][INDEX.P2];
     this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[pi][idx][INDEX.P3];
     this.VFAirDeliveryMax = AIR_DELIVERY_LIST[pi][idx][INDEX.MAX];
+    this.VFCustomCurve = false;
+    this.VFParameterSet = true;
 
     this._calculateVFAmpAndLinearCoefficiency();
     return true;
@@ -317,21 +463,78 @@ export class Compressor {
     this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[idx][mi][INDEX.P2];
     this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[idx][mi][INDEX.P3];
     this.VFAirDeliveryMax = AIR_DELIVERY_LIST[idx][mi][INDEX.MAX];
+    this.VFCustomCurve = false;
+    this.VFParameterSet = true;
 
     this._calculateVFAmpAndLinearCoefficiency();
     return true;
   }
 
-  /** Clone this compressor — preserves all fields and VF methods */
+  /**
+   * Copy electrical/model parameters from `source` without overwriting channel identity.
+   * Mirrors CAA CompressorSettingDialog "Copy to" action.
+   */
+  copyConfigFrom(source) {
+    if (!source) return false;
+    // CAA rule: Amp channels can only be copied to amp channels, power to power
+    if (Boolean(this.hasPowerChannel) !== Boolean(source.hasPowerChannel)) {
+      return false;
+    }
+
+    this.Type = source.Type;
+    this.FullLoadAirDelivery = source.FullLoadAirDelivery;
+    this.UnLoadAirDelivery = source.UnLoadAirDelivery;
+    this.NoLoadAirDelivery = source.NoLoadAirDelivery;
+    this.AirDeliveryUnit = source.AirDeliveryUnit;
+
+    this.FullLoadCurrentThreshold = source.FullLoadCurrentThreshold;
+    this.UnLoadCurrentThreshold = source.UnLoadCurrentThreshold;
+    this.NoLoadCurrentThreshold = source.NoLoadCurrentThreshold;
+
+    this.FullLoadCurrent = source.FullLoadCurrent;
+    this.UnLoadCurrent = source.UnLoadCurrent;
+    this.NoLoadCurrent = source.NoLoadCurrent;
+    this.FullLoadCosP = source.FullLoadCosP;
+    this.UnLoadCosP = source.UnLoadCosP;
+    this.NoLoadCosP = source.NoLoadCosP;
+    this.CosP = source.CosP;
+    this.SupplyVoltage = source.SupplyVoltage;
+    this.CO2EmmisionPerKWh = source.CO2EmmisionPerKWh;
+
+    this.VFMotorPower = source.VFMotorPower;
+    this.VFSystemPressure = source.VFSystemPressure;
+    this.VFPowerMin = source.VFPowerMin;
+    this.VFPowerP2 = source.VFPowerP2;
+    this.VFPowerP3 = source.VFPowerP3;
+    this.VFPowerMax = source.VFPowerMax;
+    this.VFAirDeliveryMin = source.VFAirDeliveryMin;
+    this.VFAirDeliveryP2 = source.VFAirDeliveryP2;
+    this.VFAirDeliveryP3 = source.VFAirDeliveryP3;
+    this.VFAirDeliveryMax = source.VFAirDeliveryMax;
+    this.VFAirDeliveryUnit = source.VFAirDeliveryUnit;
+    this.VFCosPhi = source.VFCosPhi;
+    this.VFParameterSet = source.VFParameterSet;
+    this.VFCustomCurve = source.VFCustomCurve;
+
+    this._calculateVFAmpAndLinearCoefficiency();
+    return true;
+  }
+
+  /** Clone this compressor — preserves all fields, channel bindings, and custom VF curves */
   clone() {
     const c = new Compressor();
 
-    // Copy config fields
     c.Type = this.Type;
     c.Status = this.Status;
     c.Selected = this.Selected;
     c.Description = this.Description;
     c.Unit = this.Unit;
+    c.inputChannelId = this.inputChannelId;
+    c.flowChannelId = this.flowChannelId;
+    c.flowChannelUnit = this.flowChannelUnit;
+    c.pairedCurrentChannelId = this.pairedCurrentChannelId;
+    c.channelMin = this.channelMin;
+    c.channelMax = this.channelMax;
 
     // Copy statistics
     c.FullLoadHours = this.FullLoadHours;
@@ -353,6 +556,7 @@ export class Compressor {
     c.TotalEnergyConsumption = this.TotalEnergyConsumption;
     c.TotalCost = this.TotalCost;
     c.TotalAirDeliveryAmount = this.TotalAirDeliveryAmount;
+    c.TotalAirDeliveryM3 = this.TotalAirDeliveryM3;
     c.MaxFlow = this.MaxFlow;
     c.MinFlow = this.MinFlow;
     c.AverageFlow = this.AverageFlow;
@@ -383,6 +587,7 @@ export class Compressor {
     c.NumStarts = this.NumStarts;
     c.NumStartsOneYear = this.NumStartsOneYear;
     c.SpecificPower = this.SpecificPower;
+    c.SpecificPowerUnit = this.SpecificPowerUnit;
 
     // Configuration
     c.CosP = this.CosP;
@@ -428,21 +633,20 @@ export class Compressor {
     c.VFAirDeliveryUnit = this.VFAirDeliveryUnit;
     c.VFCosPhi = this.VFCosPhi;
     c.VFParameterSet = this.VFParameterSet;
+    c.VFCustomCurve = this.VFCustomCurve;
     c.hasPowerChannel = this.hasPowerChannel;
     c.isFlowChannel = this.isFlowChannel;
+    c.yearRatio = this.yearRatio;
 
-    // Recompute derived VF values to keep methods valid
     c._calculateVFAmpAndLinearCoefficiency();
-    if (c.hasPowerChannel) c.calculateVFLinearCoefficiency();
-
     return c;
   }
 }
 
-// ── Utility ──────────────────────────────────────────────────────────────────
+// ── Utility & Discovery ──────────────────────────────────────────────────────
 
 /**
- * Create a default compressor configuration suitable for testing.
+ * Create a default compressor configuration suitable for testing or initial discovery.
  */
 export function createDefaultCompressor(type = COMPRESSOR_TYPE_LOAD_UNLOAD) {
   const comp = new Compressor();
@@ -451,4 +655,98 @@ export function createDefaultCompressor(type = COMPRESSOR_TYPE_LOAD_UNLOAD) {
     ? 'Variable Frequency compressor'
     : 'Load/Unload compressor';
   return comp;
+}
+
+/**
+ * Build a subdevice/sensor identity key to pair Power Meter (0x3510) current + power channels
+ * on the same physical meter, mirroring CAA CompressorSettingDialog.addChannels().
+ */
+function getPowerMeterGroupKey(ch) {
+  if (!ch) return null;
+  const subId = ch.sub_device_id;
+  if (subId != null && subId !== 0) {
+    let baseSubId = subId;
+    if (baseSubId > 32768) baseSubId -= 32768;
+    if (ch.slave_address) baseSubId -= ch.slave_address;
+    if (baseSubId === POWER_METER_SUBDEVICE_ID || subId === POWER_METER_SUBDEVICE_ID) {
+      return `pm_${ch.file_index ?? 0}_${ch.new_device_id ?? 0}_${subId}_${ch.sensor_id ?? 0}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Discover compressor configurations from `logging_chs`, deduplicating paired Power Meter
+ * Current (A) + Active Power (kW) channels and preserving existing user edits.
+ */
+export function discoverCompressorsFromChannels(channels = [], existingCompressors = [], options = {}) {
+  const voltage = options.voltage ?? DEFAULTS.SUPPLY_VOLTAGE;
+  const airDeliveryUnit = options.airDeliveryUnit ?? 'm\u00B3/h';
+
+  const currentChs = channels.filter((ch) => isCurrentUnit(ch.unit_in_ascii));
+  const powerChs = channels.filter((ch) => isPowerUnit(ch.unit_in_ascii));
+
+  // Map Power Meter groups that have an Active Power (kW) channel so we pair A -> kW
+  const powerByMeterGroup = new Map();
+  for (const pch of powerChs) {
+    const pmKey = getPowerMeterGroupKey(pch);
+    if (pmKey && !powerByMeterGroup.has(pmKey)) {
+      powerByMeterGroup.set(pmKey, pch);
+    }
+  }
+
+  const usedPowerChannelIds = new Set();
+  const discovered = [];
+
+  const buildOrReuse = (primaryCh, isPower, pairedCurrentId = null) => {
+    const chId = primaryCh.channel_id;
+    const existing = existingCompressors.find(
+      (c) => c.getInputChannelId() === chId || (pairedCurrentId != null && c.getInputChannelId() === pairedCurrentId)
+    );
+    if (existing) {
+      const cloned = existing.clone();
+      cloned.setInputChannel(chId);
+      cloned.hasPowerChannel = isPower;
+      cloned.isFlowChannel = false;
+      cloned.pairedCurrentChannelId = pairedCurrentId;
+      cloned.SupplyVoltage = voltage;
+      cloned.AirDeliveryUnit = existing.AirDeliveryUnit || airDeliveryUnit;
+      cloned._calculateVFAmpAndLinearCoefficiency();
+      return cloned;
+    }
+
+    const comp = createDefaultCompressor(COMPRESSOR_TYPE_LOAD_UNLOAD);
+    comp.Description = primaryCh.full_channel_name || primaryCh.logic_channel_description || primaryCh.sensor_description || `Compressor ${chId}`;
+    comp.setInputChannel(chId);
+    comp.hasPowerChannel = isPower;
+    comp.isFlowChannel = false;
+    comp.pairedCurrentChannelId = pairedCurrentId;
+    comp.SupplyVoltage = voltage;
+    comp.AirDeliveryUnit = airDeliveryUnit;
+    comp.FullLoadAirDelivery = 10;
+    comp.initThresholdsFromRange(primaryCh.min, primaryCh.max, isPower);
+    comp._calculateVFAmpAndLinearCoefficiency();
+    return comp;
+  };
+
+  for (const cch of currentChs) {
+    const pmKey = getPowerMeterGroupKey(cch);
+    const pairedPower = pmKey ? powerByMeterGroup.get(pmKey) : null;
+    if (pairedPower) {
+      if (!usedPowerChannelIds.has(pairedPower.channel_id)) {
+        usedPowerChannelIds.add(pairedPower.channel_id);
+        discovered.push(buildOrReuse(pairedPower, true, cch.channel_id));
+      }
+      continue;
+    }
+    discovered.push(buildOrReuse(cch, false, null));
+  }
+
+  for (const pch of powerChs) {
+    if (usedPowerChannelIds.has(pch.channel_id)) continue;
+    usedPowerChannelIds.add(pch.channel_id);
+    discovered.push(buildOrReuse(pch, true, null));
+  }
+
+  return discovered;
 }

@@ -159,8 +159,8 @@ describe('CsdAPI Parser', () => {
     expect(CsdAPI.isFileLoaded()).toBe(true);
 
     const timeRange = CsdAPI.getFileTimeRange();
-    expect(timeRange.start).toBe(startTimeMs);
-    expect(timeRange.stop).toBe(stopTimeMs);
+    expect(timeRange.start).toBe(rtcLongToTime(startTimeMs));
+    expect(timeRange.stop).toBe(rtcLongToTime(stopTimeMs));
 
     // 4. Verify Channels
     let channelsResult = null;
@@ -185,8 +185,8 @@ describe('CsdAPI Parser', () => {
     // qStart = startTime - 8 hours
     // qStop = stopTime - 8 hours
     // We add 8 hours in query to cancel it out:
-    const qStart = startTimeMs + 3600000 * 8;
-    const qStop = stopTimeMs + 3600000 * 8;
+    const qStart = rtcLongToTime(startTimeMs) + 3600000 * 8;
+    const qStop = rtcLongToTime(stopTimeMs) + 3600000 * 8;
 
     CsdAPI.getMeasurementData('0', qStart, qStop, 1, 2, res => {
       dataResult = res;
@@ -383,9 +383,10 @@ describe('CsdAPI Parser', () => {
     expect(page0Result.rows).toHaveLength(2);
     
     // Row 0
+    const expectedStartMs = rtcLongToTime(startTimeMs);
     expect(page0Result.rows[0].index).toBe(0);
     expect(page0Result.rows[0].recordId).toBe(100);
-    expect(page0Result.rows[0].timestampMs).toBe(startTimeMs);
+    expect(page0Result.rows[0].timestampMs).toBe(expectedStartMs);
     expect(page0Result.rows[0].values[0]).toBe(10.0);
     expect(page0Result.rows[0].values[1]).toBeUndefined(); // Filtered out
     expect(page0Result.rows[0].values[2]).toBe(30.0);
@@ -393,7 +394,7 @@ describe('CsdAPI Parser', () => {
     // Row 1 (timestamp for 2s interval is +2000ms per sample)
     expect(page0Result.rows[1].index).toBe(1);
     expect(page0Result.rows[1].recordId).toBe(101);
-    expect(page0Result.rows[1].timestampMs).toBe(startTimeMs + 2000);
+    expect(page0Result.rows[1].timestampMs).toBe(expectedStartMs + 2000);
     expect(page0Result.rows[1].values[0]).toBe(11.0);
     expect(page0Result.rows[1].values[2]).toBe(31.0);
 
@@ -409,7 +410,7 @@ describe('CsdAPI Parser', () => {
     expect(page2Result.rows).toHaveLength(1); // Only 1 sample left (index 4)
     expect(page2Result.rows[0].index).toBe(4);
     expect(page2Result.rows[0].recordId).toBe(104);
-    expect(page2Result.rows[0].timestampMs).toBe(startTimeMs + 8000);
+    expect(page2Result.rows[0].timestampMs).toBe(expectedStartMs + 8000);
     expect(page2Result.rows[0].values[0]).toBe(14.0);
     expect(page2Result.rows[0].values[1]).toBe(24.0);
     expect(page2Result.rows[0].values[2]).toBe(34.0);
@@ -797,8 +798,9 @@ No.,Date Time,CH1 - mV,CH2 - mV
 
     expect(CsdAPI.getNumOfSamples()).toBe(numSamples); // repaired from file size
     const range = CsdAPI.getFileTimeRange();
-    expect(range.start).toBe(startTimeMs);
-    expect(range.stop).toBe(startTimeMs + numSamples * 1000); // stop derived from repaired samples
+    const expectedStartMs = rtcLongToTime(startTimeMs);
+    expect(range.start).toBe(expectedStartMs);
+    expect(range.stop).toBe(expectedStartMs + numSamples * 1000); // stop derived from repaired samples
 
     // The repaired header is detected so the UI can offer to persist it back.
     const info = CsdAPI.needsRepair();
@@ -888,7 +890,7 @@ No.,Date Time,CH1 - mV,CH2 - mV
 
     expect(CsdAPI.getNumOfSamples()).toBe(numSamples); // clamped to what the file actually holds
     const range = CsdAPI.getFileTimeRange();
-    expect(range.stop).toBe(startTimeMs + numSamples * 1000); // garbage stop → derived from samples
+    expect(range.stop).toBe(rtcLongToTime(startTimeMs) + numSamples * 1000); // garbage stop → derived from samples
   });
 
   it('appends a second CSD file into a merged multi-file session', async () => {
@@ -1649,8 +1651,9 @@ Date Time,Flow,Pressure
     };
     await CsdAPI.loadFileFromHandle(mockHandle);
 
-    const qStart = startTimeMs + 3600000 * 8;
-    const qStop = startTimeMs + numSamples * 1000 + 3600000 * 8;
+    const expectedStartMs = rtcLongToTime(startTimeMs);
+    const qStart = expectedStartMs + 3600000 * 8;
+    const qStop = expectedStartMs + numSamples * 1000 + 3600000 * 8;
     const fetch = () => new Promise((resolve) => {
       CsdAPI.getMeasurementData('0', qStart, qStop, 1, 2, resolve);
     });
@@ -1665,7 +1668,7 @@ Date Time,Flow,Pressure
     const spikeAt = vals.indexOf(SPIKE_VAL);
     expect(spikeAt).toBeGreaterThan(-1);
     expect(vals.length).toBe(times[0].length);
-    expect(times[0][spikeAt] - 3600000 * 8).toBe(startTimeMs + SPIKE_IDX * 1000);
+    expect(times[0][spikeAt] - 3600000 * 8).toBe(expectedStartMs + SPIKE_IDX * 1000);
 
     // STRIDE (legacy fast mode): the spike at an odd index is lost, no times
     setDownsamplingMode(DOWNSAMPLING_MODE.STRIDE);

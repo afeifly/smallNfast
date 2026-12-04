@@ -45,12 +45,16 @@ export const CONSUMPTION_UNITS = [
   'cf',
 ];
 
+/**
+ * Conversion factor from 1 unit of CONSUMPTION_UNITS[i] to m³.
+ * Note: 1 cf ≈ 0.0283 m³ (matches FLOW_UNIT_RATIO_TO_M3_PER_HOUR[4] = 60 * 0.0283).
+ */
 export const CONSUMPTION_UNITS_RATIO_TO_M3 = [
   1,
   1,
   1 / 1000,
   1 / 1000,
-  1 / 0.0283,
+  0.0283,
 ];
 
 export const DEWPOINT_UNITS = [
@@ -59,12 +63,22 @@ export const DEWPOINT_UNITS = [
   `g/m${CUBIC}`,
   `mg/m${CUBIC}`,
   'g/Kg',
+  'mg/Kg',
   'ppm[v]',
   `${DEGREE}Ctd atm`,
   `${DEGREE}Ftd atm`,
 ];
 
-export const PRESSURE_UNITS = ['bar'];
+export const PRESSURE_UNITS = [
+  'bar',
+  'mbar',
+  'Pa',
+  'hPa',
+  'KPa',
+  'kPa',
+  'MPa',
+  'psi',
+];
 
 export const UNIT_STRING = [
   '',                          // 0  custom
@@ -117,11 +131,14 @@ export const UNIT_STRING = [
   'kg',                        // 47
   `m${CUBIC}/h av`,            // 48
   'l/h av',                    // 49
-  'kg/h av',                   // 50
+  `kg/h av`,                   // 50
   'cf/h av',                   // 51
   'kg/h',                      // 52
   'kg/min',                    // 53
 ];
+
+/** Selectable air delivery / flow display units (CAA CalculateSettingDialog). */
+export const AIR_DELIVERY_UNIT = [`m${CUBIC}/h`, `m${CUBIC}/min`, 'l/min', 'l/s', 'cfm'];
 
 export const UNIT_RESOLUTION = [
   1, // 0
@@ -146,7 +163,7 @@ function indexOf(arr, val) {
 }
 
 /** Normalize a unit string for tolerant matching (trim, lowercase, ³↔3, drop N-prefix, strip spaces). */
-function normalizeUnit(unit) {
+export function normalizeUnit(unit) {
   return String(unit || '')
     .trim()
     .toLowerCase()
@@ -157,7 +174,7 @@ function normalizeUnit(unit) {
 }
 
 /** Index of a flow unit in FLOW_RATE_UNITS, tolerant of case/whitespace/³-vs-3/N-prefix. */
-function flowUnitIndex(unit) {
+export function flowUnitIndex(unit) {
   const n = normalizeUnit(unit);
   for (let i = 0; i < FLOW_RATE_UNITS.length; i++) {
     if (normalizeUnit(FLOW_RATE_UNITS[i]) === n) return i;
@@ -167,7 +184,7 @@ function flowUnitIndex(unit) {
 
 /** Check if unit is current (A) */
 export function isCurrentUnit(unit) {
-  return unit === CURRENT_UNIT;
+  return String(unit || '').trim() === CURRENT_UNIT;
 }
 
 /** Check if unit is a flow rate */
@@ -181,7 +198,7 @@ export function ratioToM3PerHour(unit) {
   return i >= 0 ? FLOW_UNIT_RATIO_TO_M3_PER_HOUR[i] : 1;
 }
 
-/** Conversion ratio from given FLOW unit to m³ (consumption) */
+/** Conversion ratio from given FLOW unit's corresponding volume unit to m³ */
 export function ratioToM3BasedOnFlowUnit(flowUnit) {
   const i = flowUnitIndex(flowUnit);
   return i >= 0 ? CONSUMPTION_UNITS_RATIO_TO_M3[i] : 1;
@@ -189,8 +206,13 @@ export function ratioToM3BasedOnFlowUnit(flowUnit) {
 
 /** Conversion ratio from given consumption unit to m³ */
 export function ratioToM3BasedOnConsumptionUnit(unit) {
-  const i = indexOf(CONSUMPTION_UNITS, unit);
-  return i >= 0 ? CONSUMPTION_UNITS_RATIO_TO_M3[i] : 1;
+  const n = normalizeUnit(unit);
+  for (let i = 0; i < CONSUMPTION_UNITS.length; i++) {
+    if (normalizeUnit(CONSUMPTION_UNITS[i]) === n) {
+      return CONSUMPTION_UNITS_RATIO_TO_M3[i];
+    }
+  }
+  return 1;
 }
 
 /** How many of this flow unit fit in 1 hour (e.g. l/min → 60) */
@@ -202,23 +224,46 @@ export function flowUnitRatioToOneHour(unit) {
 /** Resolution (decimal places) for a flow unit */
 export function flowUnitResolution(unit) {
   const i = flowUnitIndex(unit);
-  return i >= 0 ? FLOW_RATE_UNIT_RESOLUTIONS[i] : 0;
+  return i >= 0 ? FLOW_RATE_UNIT_RESOLUTIONS[i] : 1;
 }
 
 /** Get the corresponding consumption unit for a given flow unit */
 export function getConsumptionUnit(flowUnit) {
   const i = flowUnitIndex(flowUnit);
-  return i >= 0 ? CONSUMPTION_UNITS[i] : '';
+  return i >= 0 ? CONSUMPTION_UNITS[i] : `m${CUBIC}`;
+}
+
+/** Convert a flow rate value from `fromUnit` to `toUnit`. */
+export function convertFlowRate(value, fromUnit, toUnit) {
+  if (!Number.isFinite(value)) return 0;
+  const fromRatio = ratioToM3PerHour(fromUnit);
+  const toRatio = ratioToM3PerHour(toUnit);
+  return toRatio > 0 ? value * (fromRatio / toRatio) : value;
+}
+
+/** Convert a consumption volume value (associated with flow units) from `fromFlowUnit` to `toFlowUnit`. */
+export function convertConsumptionByFlowUnit(value, fromFlowUnit, toFlowUnit) {
+  if (!Number.isFinite(value)) return 0;
+  const fromRatio = ratioToM3BasedOnFlowUnit(fromFlowUnit);
+  const toRatio = ratioToM3BasedOnFlowUnit(toFlowUnit);
+  return toRatio > 0 ? value * (fromRatio / toRatio) : value;
 }
 
 /** Check if unit is a dewpoint unit */
 export function isDewpointUnit(unit) {
-  return DEWPOINT_UNITS.includes(unit);
+  if (!unit) return false;
+  const u = String(unit).trim();
+  if (DEWPOINT_UNITS.includes(u)) return true;
+  return u.includes('Ctd') || u.includes('Ftd') || u.toLowerCase().includes('ppm') || u.includes('g/m');
 }
 
 /** Check if unit is a pressure unit */
 export function isPressureUnit(unit) {
-  return PRESSURE_UNITS.includes(unit);
+  if (!unit) return false;
+  const u = String(unit).trim();
+  if (PRESSURE_UNITS.includes(u)) return true;
+  const lower = u.toLowerCase();
+  return lower === 'bar' || lower === 'mbar' || lower === 'pa' || lower === 'hpa' || lower === 'kpa' || lower === 'mpa' || lower === 'psi' || lower === 'barg';
 }
 
 /** Get index into UNIT_STRING array, returns 0 if not found */
@@ -235,11 +280,11 @@ export function getUnitResolution(unit) {
 /** Check if unit is an energy unit */
 export function isEnergyUnit(unit) {
   if (!unit || !unit.trim()) return false;
-  return ENERGY_UNITS.includes(unit);
+  return ENERGY_UNITS.includes(unit.trim());
 }
 
 /** Check if unit is a power unit */
 export function isPowerUnit(unit) {
   if (!unit || !unit.trim()) return false;
-  return POWER_UNITS.includes(unit);
+  return POWER_UNITS.includes(unit.trim());
 }

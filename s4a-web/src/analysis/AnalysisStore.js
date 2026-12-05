@@ -16,11 +16,74 @@ import { calculateFlowBasedOnCurrent, calculateFlowBasedOnPower } from './VFCons
 import { convertFlowRate } from './MeasurementUnit.js';
 
 const STORAGE_KEY = 's4a_analysis_store_v1';
+const GLOBAL_STORAGE_KEY = 's4a_analysis_global_v1';
 const EXPORT_SCHEMA_VERSION = 1;
+
+export const DEFAULT_GLOBAL_SETTINGS = {
+  currency: '\u20AC',
+  costPerM3: 0.05,
+  energyCost: 0.1,
+  dualTariff: false,
+  tariff1StartHour: 6,
+  tariff1EndHour: 20,
+  tariff1Cost: 0.15,
+  tariff2StartHour: 20,
+  tariff2EndHour: 6,
+  tariff2Cost: 0.10,
+  voltage: 400,
+  co2PerKwh: 0.55,
+  showCO2: true,
+  workHourPerYear: 8760,
+  airDeliveryUnit: 'm\u00B3/h',
+  pdfOrientation: 'landscape', // 'landscape' | 'portrait'
+  includeCoverPage: true,
+  includeTrendGraph: true,
+  serviceCompany: {
+    name: '',
+    address: '',
+    contact: '',
+    phone: '',
+    email: '',
+    website: '',
+    logoDataUrl: '',
+  },
+};
 
 const listeners = new Set();
 let memoryCache = null;
+let globalCache = null;
 let pendingGraphicAction = null;
+
+function readGlobalStorage() {
+  if (globalCache) return globalCache;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(GLOBAL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          globalCache = { ...DEFAULT_GLOBAL_SETTINGS, ...parsed };
+          return globalCache;
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[AnalysisStore] Failed to read global settings:', e);
+  }
+  globalCache = { ...DEFAULT_GLOBAL_SETTINGS };
+  return globalCache;
+}
+
+function writeGlobalStorage(obj) {
+  globalCache = { ...DEFAULT_GLOBAL_SETTINGS, ...obj };
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(GLOBAL_STORAGE_KEY, JSON.stringify(globalCache));
+    }
+  } catch (e) {
+    console.warn('[AnalysisStore] Failed to write global settings:', e);
+  }
+}
 
 function readStorage() {
   if (memoryCache) return memoryCache;
@@ -177,15 +240,58 @@ export function convertElectricalValueToFlow(rawValue, comp, targetFlowUnit = 'm
   return 0;
 }
 
+// ── Default Analysis Time Window Helper ──────────────────────────────────────
+
+/**
+ * Compute the default analysis time period for a newly opened file:
+ * starts at `fileStartMs` and extends to next week's Sunday 23:59:59.999
+ * (i.e. 1–2 weeks max, e.g. Wednesday → next week's Sunday end), clamped to `fileStopMs`.
+ */
+export function computeDefaultAnalysisRange(fileStartMs, fileStopMs) {
+  if (!Number.isFinite(fileStartMs) || !Number.isFinite(fileStopMs) || fileStopMs <= fileStartMs) {
+    return { startMs: fileStartMs, stopMs: fileStopMs };
+  }
+  const startDate = new Date(fileStartMs);
+  const day = startDate.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const daysUntilThisSunday = (7 - day) % 7;
+  const daysUntilNextSunday = daysUntilThisSunday + 7; // Sun→+7d, Mon→+13d (max 2 wks), Wed→+11d
+  const endDate = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate() + daysUntilNextSunday,
+    23, 59, 59, 999
+  );
+  const clampedStop = Math.min(fileStopMs, endDate.getTime());
+  return {
+    startMs: fileStartMs,
+    stopMs: Math.max(fileStartMs, clampedStop),
+  };
+}
+
 // ── Public Store API ─────────────────────────────────────────────────────────
+
+export function getGlobalSettings() {
+  return { ...readGlobalStorage() };
+}
+
+export function saveGlobalSettings(patch = {}) {
+  const prev = readGlobalStorage();
+  const next = { ...prev, ...patch };
+  writeGlobalStorage(next);
+  emit({ type: 'global', globalSettings: getGlobalSettings() });
+  return getGlobalSettings();
+}
 
 export function getAnalysisState(fileKey) {
   const key = normalizeFileKey(fileKey);
   const all = readStorage();
   const entry = all[key];
   if (!entry) return null;
+  const global = readGlobalStorage();
   return {
+    ...global,
     ...entry,
+    airDeliveryUnit: global.airDeliveryUnit || entry.airDeliveryUnit || 'm\u00B3/h',
     compressors: Array.isArray(entry.compressors)
       ? entry.compressors.map(deserializeCompressor).filter(Boolean)
       : [],
@@ -276,11 +382,15 @@ export function importAnalysisJson(fileKey, jsonStr) {
 /** Test utility to reset in-memory cache cleanly. */
 export function _resetStoreForTests() {
   memoryCache = null;
+  globalCache = null;
   pendingGraphicAction = null;
   listeners.clear();
 }
 
 const AnalysisStore = {
+  DEFAULT_GLOBAL_SETTINGS,
+  getGlobalSettings,
+  saveGlobalSettings,
   getAnalysisState,
   hasAnalysis,
   saveAnalysisState,
@@ -294,6 +404,7 @@ const AnalysisStore = {
   serializeCompressor,
   deserializeCompressor,
   convertElectricalValueToFlow,
+  computeDefaultAnalysisRange,
 };
 
 export default AnalysisStore;

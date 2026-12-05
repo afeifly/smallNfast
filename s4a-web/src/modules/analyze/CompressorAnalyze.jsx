@@ -36,7 +36,11 @@ import {
 } from '../../analysis/MeasurementUnit.js';
 import AnalysisStore from '../../analysis/AnalysisStore.js';
 import { exportReportToPdf } from '../../util/reportPdfExport.js';
+import { renderMainTrendGraphCanvas } from '../../util/reportTrendGraph.js';
 import ThresholdPickerDialog from './ThresholdPickerDialog.jsx';
+import ReportSetupDialog from './ReportSetupDialog.jsx';
+import ReportCoverPage from './ReportCoverPage.jsx';
+import ResizableSidebar from '../../components/ResizableSidebar.jsx';
 import './Analyze.css';
 
 // Material-UI dialog and form components (line-by-line imports per GEMINI.md)
@@ -168,35 +172,50 @@ export default function CompressorAnalyze() {
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState(null);
 
+  // Global settings (shared across all CSD files via AnalysisStore)
+  const initialGlobal = AnalysisStore.getGlobalSettings();
+
   // Analyze mode: 'flow' | 'compressor' | 'system'
   const [analyzeMode, setAnalyzeMode] = useState('compressor');
-  const [airDeliveryUnit, setAirDeliveryUnit] = useState('m\u00B3/h');
+  const [airDeliveryUnit, setAirDeliveryUnit] = useState(initialGlobal.airDeliveryUnit);
 
   // Discovered channels
   const [flowChannels, setFlowChannels] = useState([]);
+  const [hasElecChannels, setHasElecChannels] = useState(false);
+  const [channelsReady, setChannelsReady] = useState(false);
   const [selectedFlowChannelIds, setSelectedFlowChannelIds] = useState([]);
   const [systemFlowChannelId, setSystemFlowChannelId] = useState(null);
 
-  // Pricing & Electricity Tariff Settings (Flat or Dual Time-of-Use)
-  const [currency, setCurrency] = useState('\u20AC');
-  const [costPerM3, setCostPerM3] = useState(0.05);
-  const [energyCost, setEnergyCost] = useState(0.1);
-  const [dualTariff, setDualTariff] = useState(false);
-  const [tariff1StartHour, setTariff1StartHour] = useState(6);
-  const [tariff1EndHour, setTariff1EndHour] = useState(20);
-  const [tariff1Cost, setTariff1Cost] = useState(0.15);
-  const [tariff2StartHour, setTariff2StartHour] = useState(20);
-  const [tariff2EndHour, setTariff2EndHour] = useState(6);
-  const [tariff2Cost, setTariff2Cost] = useState(0.10);
+  // Pricing & Electricity Tariff Settings (Global — Flat or Dual Time-of-Use)
+  const [currency, setCurrency] = useState(initialGlobal.currency);
+  const [costPerM3, setCostPerM3] = useState(initialGlobal.costPerM3);
+  const [energyCost, setEnergyCost] = useState(initialGlobal.energyCost);
+  const [dualTariff, setDualTariff] = useState(initialGlobal.dualTariff);
+  const [tariff1StartHour, setTariff1StartHour] = useState(initialGlobal.tariff1StartHour);
+  const [tariff1EndHour, setTariff1EndHour] = useState(initialGlobal.tariff1EndHour);
+  const [tariff1Cost, setTariff1Cost] = useState(initialGlobal.tariff1Cost);
+  const [tariff2StartHour, setTariff2StartHour] = useState(initialGlobal.tariff2StartHour);
+  const [tariff2EndHour, setTariff2EndHour] = useState(initialGlobal.tariff2EndHour);
+  const [tariff2Cost, setTariff2Cost] = useState(initialGlobal.tariff2Cost);
 
-  // Electrical & Audit Parameters
-  const [voltage, setVoltage] = useState(400);
+  // Electrical & Audit Parameters (Global except per-file leakThreshold & time period)
+  const [voltage, setVoltage] = useState(initialGlobal.voltage);
   const [leakThreshold, setLeakThreshold] = useState(0);
-  const [co2PerKwh, setCo2PerKwh] = useState(0.55);
-  const [showCO2, setShowCO2] = useState(true);
-  const [workHourPerYear, setWorkHourPerYear] = useState(8760);
+  const [co2PerKwh, setCo2PerKwh] = useState(initialGlobal.co2PerKwh);
+  const [showCO2, setShowCO2] = useState(initialGlobal.showCO2);
+  const [workHourPerYear, setWorkHourPerYear] = useState(initialGlobal.workHourPerYear);
+  const [pdfOrientation, setPdfOrientation] = useState(initialGlobal.pdfOrientation || 'landscape');
+  const [includeCoverPage, setIncludeCoverPage] = useState(initialGlobal.includeCoverPage !== false);
+  const [includeTrendGraph, setIncludeTrendGraph] = useState(initialGlobal.includeTrendGraph !== false);
+  const [serviceCompany, setServiceCompany] = useState(initialGlobal.serviceCompany || {});
+  const [customerCompany, setCustomerCompany] = useState({});
+  const [commentTitle, setCommentTitle] = useState('');
+  const [commentBody, setCommentBody] = useState('');
+  const [reportSetupOpen, setReportSetupOpen] = useState(false);
   const [startTimeStr, setStartTimeStr] = useState('');
   const [stopTimeStr, setStopTimeStr] = useState('');
+  const [fileTimeRange, setFileTimeRange] = useState(null);
+  const autoRanRef = useRef(false);
 
   const fmtCost = (c) => (currency || '\u20AC') + fmt(c, 2);
 
@@ -211,12 +230,14 @@ export default function CompressorAnalyze() {
   const [mobileTab, setMobileTab] = useState('config');
   const [reportDetailMode, setReportDetailMode] = useState('compact');
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [trendGraphPreviewUrl, setTrendGraphPreviewUrl] = useState(null);
 
   // Refs for d3 charts & printable report container
   const pieRef = useRef(null);
   const barRef = useRef(null);
   const flowBarRef = useRef(null);
   const reportContentRef = useRef(null);
+  const coverPageRef = useRef(null);
 
   // Draw compressor charts when results change
   useEffect(() => {
@@ -235,7 +256,38 @@ export default function CompressorAnalyze() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analyzeMode, flowReport]);
 
-  // Discover channels & hydrate saved AnalysisStore state for the active file
+  // Auto-persist global preferences across all CSD files
+  useEffect(() => {
+    AnalysisStore.saveGlobalSettings({
+      currency,
+      costPerM3,
+      energyCost,
+      dualTariff,
+      tariff1StartHour,
+      tariff1EndHour,
+      tariff1Cost,
+      tariff2StartHour,
+      tariff2EndHour,
+      tariff2Cost,
+      voltage,
+      co2PerKwh,
+      showCO2,
+      workHourPerYear,
+      airDeliveryUnit,
+      pdfOrientation,
+      includeCoverPage,
+      includeTrendGraph,
+      serviceCompany,
+    });
+  }, [
+    currency, costPerM3, energyCost, dualTariff,
+    tariff1StartHour, tariff1EndHour, tariff1Cost,
+    tariff2StartHour, tariff2EndHour, tariff2Cost,
+    voltage, co2PerKwh, showCO2, workHourPerYear,
+    airDeliveryUnit, pdfOrientation, includeCoverPage, includeTrendGraph, serviceCompany,
+  ]);
+
+  // Discover channels & hydrate per-file AnalysisStore state for the active file
   useEffect(() => {
     let cancelled = false;
     if (!TestAPI.isFileLoaded || !TestAPI.isFileLoaded()) return undefined;
@@ -245,22 +297,7 @@ export default function CompressorAnalyze() {
 
     if (saved) {
       if (saved.analyzeMode) setAnalyzeMode(saved.analyzeMode);
-      if (saved.airDeliveryUnit) setAirDeliveryUnit(saved.airDeliveryUnit);
       if (saved.leakThreshold != null) setLeakThreshold(saved.leakThreshold);
-      if (saved.currency) setCurrency(saved.currency);
-      if (saved.costPerM3 != null) setCostPerM3(saved.costPerM3);
-      if (saved.energyCost != null) setEnergyCost(saved.energyCost);
-      if (saved.dualTariff != null) setDualTariff(Boolean(saved.dualTariff));
-      if (saved.tariff1StartHour != null) setTariff1StartHour(saved.tariff1StartHour);
-      if (saved.tariff1EndHour != null) setTariff1EndHour(saved.tariff1EndHour);
-      if (saved.tariff1Cost != null) setTariff1Cost(saved.tariff1Cost);
-      if (saved.tariff2StartHour != null) setTariff2StartHour(saved.tariff2StartHour);
-      if (saved.tariff2EndHour != null) setTariff2EndHour(saved.tariff2EndHour);
-      if (saved.tariff2Cost != null) setTariff2Cost(saved.tariff2Cost);
-      if (saved.voltage != null) setVoltage(saved.voltage);
-      if (saved.co2PerKwh != null) setCo2PerKwh(saved.co2PerKwh);
-      if (saved.showCO2 != null) setShowCO2(Boolean(saved.showCO2));
-      if (saved.workHourPerYear != null) setWorkHourPerYear(saved.workHourPerYear);
       if (saved.startTimeStr) setStartTimeStr(saved.startTimeStr);
       if (saved.stopTimeStr) setStopTimeStr(saved.stopTimeStr);
       if (saved.systemFlowChannelId != null) setSystemFlowChannelId(saved.systemFlowChannelId);
@@ -270,13 +307,22 @@ export default function CompressorAnalyze() {
       if (Array.isArray(saved.compressors) && saved.compressors.length > 0) {
         setCompressors(saved.compressors);
       }
+      if (saved.customerCompany) setCustomerCompany(saved.customerCompany);
+      if (saved.commentTitle != null) setCommentTitle(saved.commentTitle);
+      if (saved.commentBody != null) setCommentBody(saved.commentBody);
     }
 
+    let initStartStr = saved?.startTimeStr || '';
+    let initStopStr = saved?.stopTimeStr || '';
     if (TestAPI.getFileTimeRange) {
       const range = TestAPI.getFileTimeRange();
       if (range && range.start && range.stop) {
-        setStartTimeStr((prev) => prev || (saved?.startTimeStr || formatDateTime(range.start)));
-        setStopTimeStr((prev) => prev || (saved?.stopTimeStr || formatDateTime(range.stop)));
+        setFileTimeRange({ start: range.start, stop: range.stop });
+        const defRange = AnalysisStore.computeDefaultAnalysisRange(range.start, range.stop);
+        if (!initStartStr) initStartStr = formatDateTime(defRange.startMs);
+        if (!initStopStr) initStopStr = formatDateTime(defRange.stopMs);
+        setStartTimeStr((prev) => prev || initStartStr);
+        setStopTimeStr((prev) => prev || initStopStr);
       }
     }
 
@@ -290,13 +336,43 @@ export default function CompressorAnalyze() {
       }).length;
 
       setFlowChannels(flows);
+      setHasElecChannels(elecCount > 0);
+      setChannelsReady(true);
+
+      const initSysFlowId = saved?.systemFlowChannelId ?? (flows.length > 0 ? flows[0].channel_id : null);
+      const initFlowIds = (Array.isArray(saved?.selectedFlowChannelIds) && saved.selectedFlowChannelIds.length > 0)
+        ? saved.selectedFlowChannelIds
+        : flows.map((f) => f.channel_id);
+
       if (flows.length > 0) {
-        setSystemFlowChannelId((prev) => prev ?? flows[0].channel_id);
-        setSelectedFlowChannelIds((prev) => (prev.length > 0 ? prev : flows.map((f) => f.channel_id)));
+        setSystemFlowChannelId((prev) => prev ?? initSysFlowId);
+        setSelectedFlowChannelIds((prev) => (prev.length > 0 ? prev : initFlowIds));
       }
-      // Auto-select Flow Analyses mode when the file has flow channels and no electrical channels
-      if (!saved && elecCount === 0 && flows.length > 0) {
-        setAnalyzeMode('flow');
+
+      const isModeSupported = (m) => (
+        m === 'flow' ? flows.length > 0
+          : m === 'system' ? (elecCount > 0 && flows.length > 0)
+            : elecCount > 0
+      );
+      let initMode = saved?.analyzeMode && isModeSupported(saved.analyzeMode)
+        ? saved.analyzeMode
+        : (elecCount > 0 ? 'compressor' : (flows.length > 0 ? 'flow' : 'compressor'));
+      setAnalyzeMode(initMode);
+
+      // Automatically run initial analysis over the default 1-2 week window so the report is populated immediately
+      if (!autoRanRef.current && (elecCount > 0 || flows.length > 0)) {
+        autoRanRef.current = true;
+        const initComps = (Array.isArray(saved?.compressors) && saved.compressors.length > 0)
+          ? saved.compressors
+          : null;
+        runAnalysis(initComps, {
+          mode: initMode,
+          startTimeStr: initStartStr,
+          stopTimeStr: initStopStr,
+          systemFlowChannelId: initSysFlowId,
+          selectedFlowChannelIds: initFlowIds,
+          leakThreshold: saved?.leakThreshold ?? 0,
+        });
       }
     });
 
@@ -309,6 +385,7 @@ export default function CompressorAnalyze() {
         setSystemFlowResult(null);
         setSystemComparison(null);
         setFlowReport(null);
+        setTrendGraphPreviewUrl(null);
         setLeakThreshold(0);
       } else if (evt.type === 'update' && evt.state && evt.state.leakThreshold != null) {
         setLeakThreshold(evt.state.leakThreshold);
@@ -327,28 +404,31 @@ export default function CompressorAnalyze() {
     AnalysisStore.saveAnalysisState(fileKey, {
       hasAnalysis: true,
       analyzeMode,
-      airDeliveryUnit,
       leakThreshold,
-      currency,
-      costPerM3,
-      energyCost,
-      dualTariff,
-      tariff1StartHour,
-      tariff1EndHour,
-      tariff1Cost,
-      tariff2StartHour,
-      tariff2EndHour,
-      tariff2Cost,
-      voltage,
-      co2PerKwh,
-      showCO2,
-      workHourPerYear,
       startTimeStr,
       stopTimeStr,
       systemFlowChannelId,
       selectedFlowChannelIds,
       compressors,
+      customerCompany,
+      commentTitle,
+      commentBody,
       ...overrides,
+    });
+  };
+
+  const handleSaveReportSetup = (setup) => {
+    if (setup.pdfOrientation) setPdfOrientation(setup.pdfOrientation);
+    setIncludeCoverPage(setup.includeCoverPage);
+    setIncludeTrendGraph(setup.includeTrendGraph);
+    setServiceCompany(setup.serviceCompany);
+    setCustomerCompany(setup.customerCompany);
+    setCommentTitle(setup.commentTitle);
+    setCommentBody(setup.commentBody);
+    persistCurrentAnalysisState({
+      customerCompany: setup.customerCompany,
+      commentTitle: setup.commentTitle,
+      commentBody: setup.commentBody,
     });
   };
 
@@ -526,7 +606,14 @@ export default function CompressorAnalyze() {
 
   // ── Streaming Analysis Execution (O(1) Memory per Page) ────────────────────
 
-  const runAnalysis = async (customComps = null) => {
+  const runAnalysis = async (customComps = null, overrides = null) => {
+    const reqMode = overrides?.mode ?? analyzeMode;
+    const reqStartStr = overrides?.startTimeStr !== undefined ? overrides.startTimeStr : startTimeStr;
+    const reqStopStr = overrides?.stopTimeStr !== undefined ? overrides.stopTimeStr : stopTimeStr;
+    const reqSysFlowId = overrides?.systemFlowChannelId !== undefined ? overrides.systemFlowChannelId : systemFlowChannelId;
+    const reqSelectedFlowIds = overrides?.selectedFlowChannelIds !== undefined ? overrides.selectedFlowChannelIds : selectedFlowChannelIds;
+    const reqLeakThreshold = overrides?.leakThreshold !== undefined ? overrides.leakThreshold : leakThreshold;
+
     // 1. Validate dual electricity tariff before scanning pages
     const tariffConfig = {
       dualTariff,
@@ -537,7 +624,7 @@ export default function CompressorAnalyze() {
       tariff2EndHour,
       tariff2Cost,
     };
-    if (analyzeMode !== 'flow' && dualTariff) {
+    if (reqMode !== 'flow' && dualTariff) {
       const tariffCheck = validateDualTariff(tariffConfig);
       if (!tariffCheck.valid) {
         const msg = intl.get('COMP_ERR_INVALID_TARIFF') || 'Invalid Time-of-Use tariff: Period 1 and Period 2 hours must partition 24 hours (e.g. 06:00–20:00 and 20:00–06:00).';
@@ -567,7 +654,7 @@ export default function CompressorAnalyze() {
       const flowChs = channels.filter((ch) => classifyChannel(ch.unit_in_ascii) === 'flow');
       setFlowChannels(flowChs);
 
-      let effectiveSysFlowId = systemFlowChannelId;
+      let effectiveSysFlowId = reqSysFlowId;
       if (flowChs.length > 0 && effectiveSysFlowId == null) {
         effectiveSysFlowId = flowChs[0].channel_id;
         setSystemFlowChannelId(effectiveSysFlowId);
@@ -591,15 +678,15 @@ export default function CompressorAnalyze() {
       }
 
       // Determine effective mode (auto-switch to 'flow' if file only has flow channels)
-      let effectiveMode = analyzeMode;
+      let effectiveMode = reqMode;
       if (effectiveMode === 'compressor' && comps.length === 0 && flowChs.length > 0) {
         effectiveMode = 'flow';
         setAnalyzeMode('flow');
       }
 
       if (effectiveMode === 'flow') {
-        const activeIds = selectedFlowChannelIds.length > 0
-          ? selectedFlowChannelIds.filter((id) => flowChs.some((f) => f.channel_id === id))
+        const activeIds = reqSelectedFlowIds.length > 0
+          ? reqSelectedFlowIds.filter((id) => flowChs.some((f) => f.channel_id === id))
           : flowChs.map((f) => f.channel_id);
 
         if (flowChs.length === 0 || activeIds.length === 0) {
@@ -609,7 +696,7 @@ export default function CompressorAnalyze() {
           setLoading(false);
           return;
         }
-        if (selectedFlowChannelIds.length === 0) {
+        if (reqSelectedFlowIds.length === 0) {
           setSelectedFlowChannelIds(activeIds);
         }
       } else if (effectiveMode === 'system') {
@@ -626,8 +713,8 @@ export default function CompressorAnalyze() {
         return;
       }
 
-      const activeFlowIds = selectedFlowChannelIds.length > 0
-        ? selectedFlowChannelIds.filter((id) => flowChs.some((f) => f.channel_id === id))
+      const activeFlowIds = reqSelectedFlowIds.length > 0
+        ? reqSelectedFlowIds.filter((id) => flowChs.some((f) => f.channel_id === id))
         : flowChs.map((f) => f.channel_id);
 
       // Build minimal channel ID set for paged reads
@@ -655,8 +742,8 @@ export default function CompressorAnalyze() {
       const sampleRate = TestAPI.getSampleRate ? TestAPI.getSampleRate() : 1;
       const sampleIntervalSec = sampleRate > 0 ? 1 / sampleRate : 1;
 
-      const startMs = startTimeStr ? (parseDateTimeStr(startTimeStr, false)?.getTime() ?? null) : null;
-      const stopMs = stopTimeStr ? (parseDateTimeStr(stopTimeStr, true)?.getTime() ?? null) : null;
+      const startMs = reqStartStr ? (parseDateTimeStr(reqStartStr, false)?.getTime() ?? null) : null;
+      const stopMs = reqStopStr ? (parseDateTimeStr(reqStopStr, true)?.getTime() ?? null) : null;
 
       const session = createStreamingAnalyzer({
         mode: effectiveMode,
@@ -671,7 +758,7 @@ export default function CompressorAnalyze() {
           energyCostPerKwh: energyCost,
           tariff: tariffConfig,
           voltage,
-          leakThreshold,
+          leakThreshold: reqLeakThreshold,
           targetFlowUnit: airDeliveryUnit,
           airUnitCost: costPerM3,
           workHourPerYear,
@@ -682,16 +769,37 @@ export default function CompressorAnalyze() {
       const pageSize = Math.min(5000, totalSamples || 5000);
       const numPages = totalSamples > 0 ? Math.ceil(totalSamples / pageSize) : 1;
 
-      for (let page = 0; page < numPages; page++) {
+      // Restrict page scan to the selected time window (with ±1 page buffer) so 1-2 week analyses stay fast
+      let startPage = 0;
+      let endPage = numPages - 1;
+      const fRange = TestAPI.getFileTimeRange ? TestAPI.getFileTimeRange() : null;
+      if (fRange && fRange.stop > fRange.start && numPages > 2) {
+        const span = fRange.stop - fRange.start;
+        if (startMs != null && startMs > fRange.start) {
+          const fracStart = Math.max(0, Math.min(1, (startMs - fRange.start) / span));
+          startPage = Math.max(0, Math.floor(fracStart * numPages) - 1);
+        }
+        if (stopMs != null && stopMs < fRange.stop) {
+          const fracStop = Math.max(0, Math.min(1, (stopMs - fRange.start) / span));
+          endPage = Math.min(numPages - 1, Math.ceil(fracStop * numPages) + 1);
+        }
+      }
+      const totalPagesToScan = Math.max(1, endPage - startPage + 1);
+
+      for (let page = startPage; page <= endPage; page++) {
         const res = await new Promise((resolve) => {
           TestAPI.getTablePage(page, pageSize, neededChannelIds, (val) => resolve(val || { rows: [] }));
         });
         const rows = res.rows || [];
         if (rows.length > 0) {
+          if (stopMs != null && rows[0].timestampMs > stopMs) {
+            setProgress(1);
+            break;
+          }
           session.feedRows(rows);
         }
-        setProgress(0.05 + 0.95 * ((page + 1) / numPages));
-        if (page % 4 === 3) {
+        setProgress(0.05 + 0.95 * ((page - startPage + 1) / totalPagesToScan));
+        if ((page - startPage) % 4 === 3) {
           await new Promise((r) => setTimeout(r, 0));
         }
       }
@@ -716,10 +824,34 @@ export default function CompressorAnalyze() {
       // Persist active analysis configuration so GraphicView unlocks Analyze Overlay & syncs leakage
       persistCurrentAnalysisState({
         analyzeMode: effectiveMode,
+        startTimeStr: reqStartStr,
+        stopTimeStr: reqStopStr,
+        leakThreshold: reqLeakThreshold,
         systemFlowChannelId: effectiveSysFlowId,
         selectedFlowChannelIds: activeFlowIds,
         compressors: comps,
       });
+
+      // Render on-screen Trend Graph preview image asynchronously (non-blocking)
+      renderMainTrendGraphCanvas({
+        mode: effectiveMode,
+        channels,
+        compressors: comps,
+        selectedFlowChannelIds: activeFlowIds,
+        systemFlowChannelId: effectiveSysFlowId,
+        startTimeMs: startMs,
+        stopTimeMs: stopMs,
+        flowUnit: airDeliveryUnit,
+        leakThreshold: reqLeakThreshold,
+        title: intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph',
+        orientation: 'landscape',
+      })
+        .then((canvas) => {
+          setTrendGraphPreviewUrl(canvas ? canvas.toDataURL('image/png') : null);
+        })
+        .catch(() => {
+          setTrendGraphPreviewUrl(null);
+        });
     } catch (e) {
       console.error('Analysis error:', e);
       setError((intl.get('COMP_ERR_ANALYSIS_FAILED') || 'Analysis failed: ') + e.message);
@@ -734,15 +866,17 @@ export default function CompressorAnalyze() {
     const svgEl = pieRef.current;
     if (!svgEl) return;
 
-    const width = 400;
-    const height = 340;
-    const radius = Math.min(width, height - 50) / 2 - 15;
+    const width = 440;
+    const height = 220;
+    const radius = 94;
+    const cx = 114;
+    const cy = height / 2;
 
     const svg = d3.select(svgEl);
     svg.selectAll('*').remove();
     svg.attr('viewBox', `0 0 ${width} ${height}`);
 
-    const g = svg.append('g').attr('transform', `translate(${width / 2}, ${(height - 50) / 2 + 10})`);
+    const g = svg.append('g').attr('transform', `translate(${cx}, ${cy})`);
 
     const activeComps = compressors.filter((c) => c.Selected);
     const pieData = [
@@ -753,9 +887,10 @@ export default function CompressorAnalyze() {
 
     if (pieData.length === 0) return;
 
+    const totalHours = pieData.reduce((s, d) => s + d.value, 0) || 1;
     const pie = d3.pie().value((d) => d.value).sort(null);
-    const arc = d3.arc().innerRadius(0).outerRadius(radius);
-    const arcHover = d3.arc().innerRadius(0).outerRadius(radius + 8);
+    const arc = d3.arc().innerRadius(42).outerRadius(radius);
+    const arcHover = d3.arc().innerRadius(42).outerRadius(radius + 6);
 
     g.selectAll('path')
       .data(pie(pieData))
@@ -763,25 +898,52 @@ export default function CompressorAnalyze() {
       .append('path')
       .attr('d', arc)
       .attr('fill', (d) => d.data.color)
-      .attr('stroke', '#fff')
+      .attr('stroke', '#ffffff')
       .attr('stroke-width', 2)
       .on('mouseenter', function () {
-        d3.select(this).transition().duration(200).attr('d', arcHover);
+        d3.select(this).transition().duration(180).attr('d', arcHover);
       })
       .on('mouseleave', function () {
-        d3.select(this).transition().duration(200).attr('d', arc);
+        d3.select(this).transition().duration(180).attr('d', arc);
       });
 
-    const itemWidth = 130;
-    const totalLegendWidth = (pieData.length - 1) * itemWidth + 95;
-    const legendOffset = Math.max(0, (width - totalLegendWidth) / 2);
-    const legend = svg.append('g').attr('transform', `translate(${legendOffset}, 315)`);
+    // Center total hours readout inside donut
+    g.append('text')
+      .attr('text-anchor', 'middle')
+      .attr('y', -2)
+      .attr('font-size', 14)
+      .attr('font-weight', 800)
+      .attr('fill', '#0f172a')
+      .text(fmtHrs(totalHours));
+    g.append('text')
+      .attr('text-anchor', 'middle')
+      .attr('y', 14)
+      .attr('font-size', 10)
+      .attr('font-weight', 600)
+      .attr('fill', '#64748b')
+      .text(intl.get('COMP_TOTAL') || 'Total');
+
+    // Vertical legend aligned cleanly on the right side
+    const rowHeight = 40;
+    const legendStartY = Math.max(18, (height - pieData.length * rowHeight) / 2 + 4);
+    const legend = svg.append('g').attr('transform', `translate(232, ${legendStartY})`);
     pieData.forEach((d, i) => {
-      const leg = legend.append('g').attr('transform', `translate(${i * itemWidth}, 0)`);
-      leg.append('rect').attr('width', 12).attr('height', 12).attr('fill', d.color).attr('rx', 2);
+      const pct = ((d.value / totalHours) * 100).toFixed(1);
+      const leg = legend.append('g').attr('transform', `translate(0, ${i * rowHeight})`);
+      leg.append('rect').attr('width', 12).attr('height', 12).attr('y', 1).attr('fill', d.color).attr('rx', 2);
       leg.append('text')
-        .attr('x', 18).attr('y', 10).attr('font-size', 11).attr('fill', '#334155')
-        .text(`${d.label}: ${fmtHrs(d.value)}`);
+        .attr('x', 19)
+        .attr('y', 11)
+        .attr('font-size', 12)
+        .attr('font-weight', 700)
+        .attr('fill', '#0f172a')
+        .text(d.label);
+      leg.append('text')
+        .attr('x', 19)
+        .attr('y', 26)
+        .attr('font-size', 11)
+        .attr('fill', '#475569')
+        .text(`${fmtHrs(d.value)} (${pct}%)`);
     });
   };
 
@@ -791,9 +953,9 @@ export default function CompressorAnalyze() {
     const svgEl = barRef.current;
     if (!svgEl) return;
 
-    const width = 600;
-    const height = 340;
-    const margin = { top: 20, right: 20, bottom: 85, left: 60 };
+    const width = 620;
+    const height = 220;
+    const margin = { top: 20, right: 112, bottom: 56, left: 54 };
 
     const svg = d3.select(svgEl);
     svg.selectAll('*').remove();
@@ -819,10 +981,22 @@ export default function CompressorAnalyze() {
 
     if (data.length === 0) return;
 
-    const x0 = d3.scaleBand().domain(data.map((d) => d.id)).range([margin.left, width - margin.right]).padding(0.14);
-    const x1 = d3.scaleBand().domain(['full', 'unload', 'noload']).range([0, x0.bandwidth()]).padding(0.05);
+    const x0 = d3.scaleBand().domain(data.map((d) => d.id)).range([margin.left, width - margin.right]).padding(0.18);
+    const x1 = d3.scaleBand().domain(['full', 'unload', 'noload']).range([0, x0.bandwidth()]).padding(0.06);
     const yMax = Math.max(1, (d3.max(data, (d) => Math.max(d.full, d.unload, d.noload)) || 1) * 1.15);
     const y = d3.scaleLinear().domain([0, yMax]).range([height - margin.bottom, margin.top]);
+
+    // Subtle horizontal gridlines
+    const yTicks = y.ticks(5);
+    yTicks.forEach((tv) => {
+      svg.append('line')
+        .attr('x1', margin.left)
+        .attr('x2', width - margin.right)
+        .attr('y1', y(tv))
+        .attr('y2', y(tv))
+        .attr('stroke', '#e2e8f0')
+        .attr('stroke-width', 0.8);
+    });
 
     const colorMap = { full: '#00ac86', unload: '#f59e0b', noload: '#ef4444' };
 
@@ -833,45 +1007,63 @@ export default function CompressorAnalyze() {
           .attr('x', x0(d.id) + x1(key))
           .attr('y', y(d[key]))
           .attr('width', x1.bandwidth())
-          .attr('height', y(0) - y(d[key]))
+          .attr('height', Math.max(0, y(0) - y(d[key])))
           .attr('fill', colorMap[key])
-          .attr('rx', 3);
+          .attr('rx', 2.5);
       });
     });
 
+    // Explicit bottom X-axis & left Y-axis with concrete stroke colors (so html2canvas always renders them crisply)
     const xAxis = d3.axisBottom(x0).tickFormat((id) => {
       const item = data[Number(id)];
       return item ? item.label : id;
     });
-    svg.append('g')
+    const xAxisG = svg.append('g')
       .attr('transform', `translate(0, ${height - margin.bottom})`)
-      .call(xAxis)
-      .selectAll('text')
-      .attr('transform', 'rotate(-25)')
+      .call(xAxis);
+    xAxisG.select('.domain').attr('stroke', '#475569').attr('stroke-width', 1.3);
+    xAxisG.selectAll('.tick line').attr('stroke', '#475569');
+    xAxisG.selectAll('text')
+      .attr('transform', 'rotate(-24)')
       .style('text-anchor', 'end')
-      .attr('dx', '-.6em')
-      .attr('dy', '.6em')
-      .attr('font-size', 10);
+      .attr('dx', '-.5em')
+      .attr('dy', '.5em')
+      .attr('font-size', 10)
+      .attr('fill', '#334155');
 
-    const yAxis = d3.axisLeft(y).ticks(6);
-    svg.append('g').attr('transform', `translate(${margin.left}, 0)`).call(yAxis);
+    const yAxis = d3.axisLeft(y).ticks(5);
+    const yAxisG = svg.append('g')
+      .attr('transform', `translate(${margin.left}, 0)`)
+      .call(yAxis);
+    yAxisG.select('.domain').attr('stroke', '#475569').attr('stroke-width', 1.3);
+    yAxisG.selectAll('.tick line').attr('stroke', '#475569');
+    yAxisG.selectAll('text').attr('font-size', 10).attr('fill', '#334155');
 
     svg.append('text')
-      .attr('x', margin.left + 10).attr('y', 14).attr('font-size', 11).attr('fill', '#64748b')
+      .attr('x', margin.left + 6)
+      .attr('y', 14)
+      .attr('font-size', 11)
+      .attr('font-weight', 700)
+      .attr('fill', '#475569')
       .text('kWh');
 
-    const totalLegendWidth = 2 * 120 + 80;
-    const legendOffset = margin.left + Math.max(0, (width - margin.left - margin.right - totalLegendWidth) / 2);
-    const legend = svg.append('g').attr('transform', `translate(${legendOffset}, 315)`);
+    // Vertical legend on the right side
     const legData = [
       { label: intl.get('COMP_FULL_LOAD') || 'Full Load', color: '#00ac86' },
       { label: intl.get('COMP_UNLOAD') || 'Unload', color: '#f59e0b' },
       { label: intl.get('COMP_NO_LOAD') || 'No Load', color: '#ef4444' },
     ];
+    const legend = svg.append('g').attr('transform', `translate(${width - margin.right + 16}, ${margin.top + 12})`);
     legData.forEach((d, i) => {
-      const g = legend.append('g').attr('transform', `translate(${i * 120}, 0)`);
+      const g = legend.append('g').attr('transform', `translate(0, ${i * 26})`);
       g.append('rect').attr('width', 12).attr('height', 12).attr('fill', d.color).attr('rx', 2);
-      g.append('text').attr('x', 18).attr('y', 10).attr('font-size', 11).attr('fill', '#475569').text(d.label);
+      g.append('text')
+        .attr('x', 18)
+        .attr('y', 10)
+        .attr('font-size', 11)
+        .attr('font-weight', 600)
+        .attr('fill', '#334155')
+        .text(d.label);
     });
   };
 
@@ -911,17 +1103,23 @@ export default function CompressorAnalyze() {
         .attr('rx', 4);
     });
 
-    svg.append('g')
+    const xAxisG = svg.append('g')
       .attr('transform', `translate(0, ${height - margin.bottom})`)
-      .call(d3.axisBottom(x).tickFormat((id) => (data[Number(id)] ? data[Number(id)].label : id)))
-      .selectAll('text')
+      .call(d3.axisBottom(x).tickFormat((id) => (data[Number(id)] ? data[Number(id)].label : id)));
+    xAxisG.select('.domain').attr('stroke', '#475569').attr('stroke-width', 1.3);
+    xAxisG.selectAll('.tick line').attr('stroke', '#475569');
+    xAxisG.selectAll('text')
       .attr('transform', 'rotate(-20)')
       .style('text-anchor', 'end')
-      .attr('font-size', 10.5);
+      .attr('font-size', 10.5)
+      .attr('fill', '#334155');
 
-    svg.append('g')
+    const yAxisG = svg.append('g')
       .attr('transform', `translate(${margin.left}, 0)`)
       .call(d3.axisLeft(y).ticks(6));
+    yAxisG.select('.domain').attr('stroke', '#475569').attr('stroke-width', 1.3);
+    yAxisG.selectAll('.tick line').attr('stroke', '#475569');
+    yAxisG.selectAll('text').attr('font-size', 10).attr('fill', '#334155');
 
     svg.append('text')
       .attr('x', margin.left + 8)
@@ -964,16 +1162,52 @@ export default function CompressorAnalyze() {
     );
   };
 
-  const handleExportPdf = async () => {
+  const handleExportPdf = async (overrideSetup = null) => {
     if (exportingPdf) return;
     setExportingPdf(true);
     try {
+      const effOrientation = overrideSetup?.pdfOrientation ?? pdfOrientation;
+      const effCover = overrideSetup?.includeCoverPage ?? includeCoverPage;
+      const effTrend = overrideSetup?.includeTrendGraph ?? includeTrendGraph;
+
+      // Allow React to flush freshly saved Cover Page fields/Logo into the DOM before capture
+      if (overrideSetup) {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
+
       const prefix = analyzeMode === 'flow'
         ? 'S4A_Flow_Report'
         : analyzeMode === 'system'
           ? 'S4A_System_Report'
           : 'S4A_Compressor_Report';
-      const res = await exportReportToPdf(reportContentRef.current, prefix);
+
+      let trendGraphCanvas = null;
+      if (effTrend) {
+        const chs = await new Promise((resolve) => {
+          TestAPI.getChannels((res) => resolve(res ? res.logging_chs || [] : []));
+        });
+        const startMs = startTimeStr ? (parseDateTimeStr(startTimeStr, false)?.getTime() ?? null) : null;
+        const stopMs = stopTimeStr ? (parseDateTimeStr(stopTimeStr, true)?.getTime() ?? null) : null;
+        trendGraphCanvas = await renderMainTrendGraphCanvas({
+          mode: analyzeMode,
+          channels: chs,
+          compressors,
+          selectedFlowChannelIds,
+          systemFlowChannelId,
+          startTimeMs: startMs,
+          stopTimeMs: stopMs,
+          flowUnit: airDeliveryUnit,
+          leakThreshold,
+          title: intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph',
+          orientation: effOrientation,
+        });
+      }
+
+      const res = await exportReportToPdf(reportContentRef.current, prefix, {
+        orientation: effOrientation,
+        coverElement: effCover ? coverPageRef.current : null,
+        trendGraphCanvas,
+      });
       if (res && res.method === 'tauri-pdf' && res.saved) {
         notifyApp(
           intl.get('COMP_EXPORT_PDF') || 'Export PDF',
@@ -1029,6 +1263,27 @@ export default function CompressorAnalyze() {
 
   const selectedComps = compressors.filter((c) => c.Selected);
 
+  const hasFlowChannels = flowChannels.length > 0;
+  const canRunFlow = hasFlowChannels;
+  const canRunCompressor = hasElecChannels;
+  const canRunSystem = hasElecChannels && hasFlowChannels;
+  const hasAnyAnalyzableChannel = canRunFlow || canRunCompressor;
+  const canRunCurrentMode = analyzeMode === 'flow'
+    ? canRunFlow
+    : analyzeMode === 'system'
+      ? canRunSystem
+      : canRunCompressor;
+
+  const handleAnalyzeModeChange = (nextMode) => {
+    setAnalyzeMode(nextMode);
+    setSystemResult(null);
+    setSystemFlowResult(null);
+    setSystemComparison(null);
+    setFlowReport(null);
+    setTrendGraphPreviewUrl(null);
+    setError(null);
+  };
+
   return (
     <div className={`analyze-container mobile-tab-${mobileTab}`}>
       {/* Small Screen View Switcher (Hidden on Desktop via CSS) */}
@@ -1052,7 +1307,13 @@ export default function CompressorAnalyze() {
       </div>
 
       {/* Sidebar Settings */}
-      <aside className="analyze-sidebar">
+      <ResizableSidebar
+        className="analyze-sidebar"
+        storageKey="analyze"
+        defaultWidth={280}
+        minWidth={220}
+        maxWidth={520}
+      >
         <h3 className="sidebar-section-title">{intl.get('COMP_SETTINGS') || 'Settings'}</h3>
 
         <div className="sidebar-input-group">
@@ -1060,11 +1321,18 @@ export default function CompressorAnalyze() {
           <select
             className="sidebar-input"
             value={analyzeMode}
-            onChange={(e) => setAnalyzeMode(e.target.value)}
+            onChange={(e) => handleAnalyzeModeChange(e.target.value)}
+            disabled={channelsReady && !hasAnyAnalyzableChannel}
           >
-            <option value="flow">{intl.get('COMP_FLOW_ANALYSES') || 'Flow Analyses'}</option>
-            <option value="compressor">{intl.get('COMP_COMPRESSOR_ANALYSES') || 'Compressor Analyses'}</option>
-            <option value="system">{intl.get('COMP_SYSTEM_ANALYSES') || 'System Analyses'}</option>
+            <option value="flow" disabled={channelsReady && !canRunFlow}>
+              {intl.get('COMP_FLOW_ANALYSES') || 'Flow Analyses'}
+            </option>
+            <option value="compressor" disabled={channelsReady && !canRunCompressor}>
+              {intl.get('COMP_COMPRESSOR_ANALYSES') || 'Compressor Analyses'}
+            </option>
+            <option value="system" disabled={channelsReady && !canRunSystem}>
+              {intl.get('COMP_SYSTEM_ANALYSES') || 'System Analyses'}
+            </option>
           </select>
         </div>
 
@@ -1146,7 +1414,31 @@ export default function CompressorAnalyze() {
         </div>
 
         <div className="sidebar-input-group">
-          <label className="sidebar-label">{intl.get('COMP_ANALYSIS_TIME_PERIOD') || 'Analysis Time Period (optional)'}</label>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+            <label className="sidebar-label" style={{ marginBottom: 0 }}>
+              {intl.get('COMP_ANALYSIS_TIME_PERIOD') || 'Analysis Time Period'}
+            </label>
+            {fileTimeRange && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStartTimeStr(formatDateTime(fileTimeRange.start));
+                  setStopTimeStr(formatDateTime(fileTimeRange.stop));
+                }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  padding: '0 2px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  color: '#00ac86',
+                  cursor: 'pointer',
+                }}
+              >
+                {intl.get('COMP_FULL_RANGE') || 'Full Range'}
+              </button>
+            )}
+          </div>
           <DatePicker
             className="sidebar-input"
             selected={parseDateTimeStr(startTimeStr, false)}
@@ -1395,7 +1687,11 @@ export default function CompressorAnalyze() {
           </div>
         )}
 
-        <button className="sidebar-reload-btn" onClick={() => runAnalysis()} disabled={loading}>
+        <button
+          className="sidebar-reload-btn"
+          onClick={() => runAnalysis()}
+          disabled={loading || (channelsReady && !canRunCurrentMode)}
+        >
           {loading ? (intl.get('COMP_ANALYZING_BTN') || 'Analyzing...') : (intl.get('COMP_RUN_ANALYSIS') || 'Run Analysis')}
         </button>
 
@@ -1423,7 +1719,7 @@ export default function CompressorAnalyze() {
         )}
 
         {error && <div className="analyze-error">{error}</div>}
-      </aside>
+      </ResizableSidebar>
 
       {/* Main Content */}
       <main className="analyze-main-content">
@@ -1472,7 +1768,7 @@ export default function CompressorAnalyze() {
                 )}
                 <button
                   className="export-pdf-btn"
-                  onClick={handleExportPdf}
+                  onClick={() => setReportSetupOpen(true)}
                   disabled={exportingPdf}
                   style={{
                     background: 'linear-gradient(135deg, #00ac86 0%, #007d61 100%)',
@@ -1510,6 +1806,17 @@ export default function CompressorAnalyze() {
                 {reportSubtitleText} — {intl.get('COMP_GENERATED_ON') || 'Generated on'} {formatDateTime(Date.now())}
               </p>
             </div>
+
+            {/* On-screen Trend Graph Preview Image (dedicated full-page high-DPI graph is inserted as PDF Page 2) */}
+            {trendGraphPreviewUrl && (
+              <div className="chart-card trend-graph-preview-card" style={{ padding: '12px' }}>
+                <img
+                  src={trendGraphPreviewUrl}
+                  alt={intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph'}
+                  style={{ width: '100%', height: 'auto', display: 'block', borderRadius: '4px' }}
+                />
+              </div>
+            )}
 
             {/* ── MODE A: FLOW ANALYSES REPORT ── */}
             {analyzeMode === 'flow' && flowReport && (
@@ -1889,11 +2196,11 @@ export default function CompressorAnalyze() {
                 <div className="charts-row">
                   <div className="chart-card" style={{ flex: 1 }}>
                     <h4 className="card-title">{intl.get('COMP_LOAD_DISTRIBUTION') || 'Load Distribution'}</h4>
-                    <svg ref={pieRef} width="100%" height="340" />
+                    <svg ref={pieRef} style={{ width: '100%', height: 'auto', display: 'block', aspectRatio: '440 / 220' }} />
                   </div>
-                  <div className="chart-card" style={{ flex: 1.5 }}>
+                  <div className="chart-card" style={{ flex: 1.4 }}>
                     <h4 className="card-title">{intl.get('COMP_ENERGY_BY_COMPRESSOR') || 'Energy by Compressor'}</h4>
-                    <svg ref={barRef} width="100%" height="340" />
+                    <svg ref={barRef} style={{ width: '100%', height: 'auto', display: 'block', aspectRatio: '620 / 220' }} />
                   </div>
                 </div>
 
@@ -2302,6 +2609,14 @@ export default function CompressorAnalyze() {
                 )}
               </>
             )}
+          </div>
+        ) : channelsReady && !hasAnyAnalyzableChannel ? (
+          <div className="empty-state-container">
+            <Icons.Compressor />
+            <h3 className="empty-state-title">{intl.get('COMP_TITLE') || 'Compressor Analysis'}</h3>
+            <p className="empty-state-desc">
+              {intl.get('COMP_ERR_NO_VALID_CHANNELS') || 'No current (A), power (kW), or flow channels found. Cannot run compressor analysis.'}
+            </p>
           </div>
         ) : (
           <div className="empty-state-container">
@@ -2741,6 +3056,42 @@ export default function CompressorAnalyze() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Off-screen Printable Audit Cover Page (Page 1 when includeCoverPage is enabled) */}
+      {activeReportReady && includeCoverPage && (
+        <div className="cover-capture-host">
+          <ReportCoverPage
+            coverRef={coverPageRef}
+            reportTitle={reportTitleText}
+            reportSubtitle={reportSubtitleText}
+            fileName={(TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || ''}
+            startTimeStr={startTimeStr}
+            stopTimeStr={stopTimeStr}
+            generatedAtStr={formatDateTime(Date.now())}
+            serviceCompany={serviceCompany}
+            customerCompany={customerCompany}
+            commentTitle={commentTitle}
+            commentBody={commentBody}
+          />
+        </div>
+      )}
+
+      {/* Report Setup & Export PDF Dialog (Orientation, Cover Page, Logo, Customer Info, Trend Graph) */}
+      {reportSetupOpen && (
+        <ReportSetupDialog
+          open
+          onClose={() => setReportSetupOpen(false)}
+          onSave={handleSaveReportSetup}
+          onExport={handleExportPdf}
+          pdfOrientation={pdfOrientation}
+          includeCoverPage={includeCoverPage}
+          includeTrendGraph={includeTrendGraph}
+          serviceCompany={serviceCompany}
+          customerCompany={customerCompany}
+          commentTitle={commentTitle}
+          commentBody={commentBody}
+        />
+      )}
 
       {/* Interactive D3 Waveform Threshold Picker Dialog */}
       {currentEditingComp && (

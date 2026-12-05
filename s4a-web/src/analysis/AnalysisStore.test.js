@@ -88,4 +88,50 @@ describe('AnalysisStore', () => {
     expect(convertElectricalValueToFlow(vfd.VFPowerMax, vfd, 'm\u00B3/h'))
       .toBeCloseTo(vfd.VFAirDeliveryMax * 60, 2);
   });
+
+  it('persists global settings across files and preserves them when clearing a single file', () => {
+    AnalysisStore.saveGlobalSettings({
+      currency: '$',
+      energyCost: 0.18,
+      voltage: 480,
+      pdfOrientation: 'portrait',
+    });
+    AnalysisStore.saveAnalysisState('fileA.csd', { leakThreshold: 12 });
+    AnalysisStore.clearAnalysisState('fileA.csd');
+
+    expect(AnalysisStore.hasAnalysis('fileA.csd')).toBe(false);
+    const g = AnalysisStore.getGlobalSettings();
+    expect(g.currency).toBe('$');
+    expect(g.energyCost).toBe(0.18);
+    expect(g.voltage).toBe(480);
+    expect(g.pdfOrientation).toBe('portrait');
+  });
+
+  it('computes default analysis range from start time to next week Sunday end (max 2 weeks)', () => {
+    // 2026-12-02 is Wednesday (day=3); this Sunday is Dec 6, next week Sunday is Dec 13 23:59:59.999
+    const wedStart = new Date(2026, 11, 2, 10, 30, 0, 0).getTime();
+    const longStop = new Date(2026, 11, 31, 23, 59, 59, 0).getTime();
+    const resWed = AnalysisStore.computeDefaultAnalysisRange(wedStart, longStop);
+    const stopWed = new Date(resWed.stopMs);
+    expect(resWed.startMs).toBe(wedStart);
+    expect(stopWed.getFullYear()).toBe(2026);
+    expect(stopWed.getMonth()).toBe(11);
+    expect(stopWed.getDate()).toBe(13);
+    expect(stopWed.getDay()).toBe(0); // Sunday
+    expect(stopWed.getHours()).toBe(23);
+    expect(stopWed.getMinutes()).toBe(59);
+    expect(stopWed.getSeconds()).toBe(59);
+
+    // 2026-11-30 is Monday (day=1); next week Sunday is Dec 13 (14 calendar days = 2 weeks max)
+    const monStart = new Date(2026, 10, 30, 0, 0, 0, 0).getTime();
+    const resMon = AnalysisStore.computeDefaultAnalysisRange(monStart, longStop);
+    const stopMon = new Date(resMon.stopMs);
+    expect(stopMon.getDate()).toBe(13);
+    expect(stopMon.getDay()).toBe(0);
+
+    // Short 2-day file clamps to fileStopMs
+    const shortStop = new Date(2026, 11, 4, 15, 0, 0, 0).getTime();
+    const resShort = AnalysisStore.computeDefaultAnalysisRange(wedStart, shortStop);
+    expect(resShort.stopMs).toBe(shortStop);
+  });
 });

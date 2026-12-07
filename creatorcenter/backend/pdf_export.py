@@ -16,6 +16,11 @@ import logging
 import base64
 import html
 import httpx
+import ziamath as zm
+zm.config.svg2 = False  # Emit direct <path> elements so WeasyPrint renders cleanly without <symbol> artifacts or duplicate IDs
+from pygments import highlight
+from pygments.lexers import get_lexer_by_name, TextLexer
+from pygments.formatters import HtmlFormatter
 from weasyprint import HTML, CSS
 from backend.config import UPLOADS_DIR
 from backend.job_manager import update_job_progress
@@ -106,8 +111,9 @@ def _resolve_images(html: str) -> str:
 def _render_mermaid_charts_in_html(html_string: str) -> str:
     """
     Finds <pre><code class="language-mermaid">...</code></pre> blocks in the HTML,
-    extracts the Mermaid code, unescapes it, base64 encodes it, fetches the compiled
-    SVG from mermaid.ink, and replaces the block with the SVG inline.
+    extracts the Mermaid code, unescapes it, URL-safe base64 encodes it, fetches a
+    WeasyPrint-compatible rendered image (PNG via mermaid.ink/img, avoiding SVG
+    <foreignObject> blank-label bugs in WeasyPrint), and embeds it inline.
     """
     pattern = re.compile(
         r'<pre(?:\s+class="[^"]*")?\s*><code\s+class="language-mermaid"\s*>(.*?)</code></pre>',
@@ -121,19 +127,37 @@ def _render_mermaid_charts_in_html(html_string: str) -> str:
             return match.group(0)
 
         try:
-            code_bytes = mermaid_code.encode("utf-8")
-            base64_str = base64.b64encode(code_bytes).decode("utf-8")
-            url = f"https://mermaid.ink/svg/{base64_str}"
+            payload = json.dumps({
+                "code": mermaid_code,
+                "mermaid": {"theme": "default"},
+            }).encode("utf-8")
+            base64_str = base64.urlsafe_b64encode(payload).decode("ascii")
 
-            response = httpx.get(url, timeout=10.0)
-            if response.status_code == 200 and response.text.strip().startswith("<svg"):
-                svg_content = response.text.strip()
-                # Wrap the SVG in a styled div so WeasyPrint centers it and doesn't break pages
+            # Use PNG from mermaid.ink/img so WeasyPrint renders all text labels accurately
+            # (WeasyPrint does not support <foreignObject> HTML labels inside Mermaid SVGs).
+            img_url = f"https://mermaid.ink/img/{base64_str}?type=png&bgColor=white"
+            response = httpx.get(img_url, timeout=15.0, follow_redirects=True)
+            content_type = response.headers.get("content-type", "")
+            if response.status_code == 200 and content_type.startswith("image/"):
+                img_b64 = base64.b64encode(response.content).decode("ascii")
+                mime = content_type.split(";")[0].strip()
                 return (
-                    f'<div class="mermaid-chart" style="display: block; margin: 12pt 0; text-align: center; page-break-inside: avoid;">'
-                    f'{svg_content}'
+                    f'<div class="mermaid-chart">'
+                    f'<img src="data:{mime};base64,{img_b64}" alt="Mermaid Diagram" '
+                    f'style="display: inline-block; max-width: 100%; height: auto; margin: 0 auto;" />'
                     f'</div>'
                 )
+
+            # Fallback to SVG with htmlLabels disabled so WeasyPrint can render native SVG <text>
+            svg_payload = json.dumps({
+                "code": mermaid_code,
+                "mermaid": {"theme": "default", "flowchart": {"htmlLabels": False}},
+            }).encode("utf-8")
+            svg_b64 = base64.urlsafe_b64encode(svg_payload).decode("ascii")
+            svg_url = f"https://mermaid.ink/svg/{svg_b64}"
+            svg_resp = httpx.get(svg_url, timeout=15.0, follow_redirects=True)
+            if svg_resp.status_code == 200 and svg_resp.text.strip().startswith("<svg"):
+                return f'<div class="mermaid-chart">{svg_resp.text.strip()}</div>'
         except Exception as e:
             # Fallback gracefully to raw code on any fetch failure or timeout
             print(f"Failed to fetch/render mermaid chart from mermaid.ink: {e}", flush=True)
@@ -193,14 +217,17 @@ def _get_font_css(target_lang: str = "en") -> str:
     mono_regular = _find_font(
         "/System/Library/Fonts/Supplemental/Courier New.ttf",
         "/Library/Fonts/Courier New.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoMono-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     )
     mono_bold = _find_font(
         "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
         "/Library/Fonts/Courier New Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
     ) or mono_regular
 
     # --- CJK fallback ---
@@ -339,23 +366,110 @@ code {{
 pre {{
     font-family: {mono_stack};
     font-size: 8.5pt;
-    color: #334155;
+    line-height: 1.5;
+    color: #1e293b;
     background: #f8fafc;
     border: 1px solid #e2e8f0;
     border-left: 3px solid #6366f1;
+    border-radius: 4px;
     padding: 8pt 10pt;
     margin: 8pt 0;
     white-space: pre-wrap;
-    word-break: break-all;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
     page-break-inside: avoid;
 }}
 pre code {{
+    font-family: {mono_stack};
     font-size: inherit;
     color: inherit;
     background: none;
     padding: 0;
     border: none;
     border-radius: 0;
+}}
+.code-block-wrapper {{
+    margin: 8pt 0;
+    border: 1px solid #e2e8f0;
+    border-left: 3px solid #6366f1;
+    border-radius: 4px;
+    background: #f8fafc;
+    page-break-inside: avoid;
+    overflow: hidden;
+}}
+.code-block-lang {{
+    font-family: {mono_stack};
+    font-size: 7.5pt;
+    font-weight: bold;
+    color: #64748b;
+    background: #f1f5f9;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 2pt 10pt;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}}
+.code-block-wrapper .codehilite {{
+    margin: 0;
+    background: transparent;
+}}
+.code-block-wrapper .codehilite pre {{
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 8pt 10pt;
+    font-family: {mono_stack};
+    font-size: 8.5pt;
+    line-height: 1.5;
+    color: #1e293b;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+}}
+/* Pygments GitHub-light syntax colors */
+.codehilite .c, .codehilite .ch, .codehilite .cm, .codehilite .c1, .codehilite .cs {{ color: #6a737d; font-style: italic; }}
+.codehilite .cp, .codehilite .cpf {{ color: #d73a49; font-weight: bold; }}
+.codehilite .k, .codehilite .kc, .codehilite .kd, .codehilite .kn, .codehilite .kp, .codehilite .kr, .codehilite .kt {{ color: #d73a49; font-weight: bold; }}
+.codehilite .o, .codehilite .ow {{ color: #d73a49; }}
+.codehilite .s, .codehilite .sa, .codehilite .sb, .codehilite .sc, .codehilite .dl, .codehilite .sd, .codehilite .s2, .codehilite .se, .codehilite .sh, .codehilite .si, .codehilite .sx, .codehilite .sr, .codehilite .s1, .codehilite .ss {{ color: #032f62; }}
+.codehilite .m, .codehilite .mb, .codehilite .mf, .codehilite .mh, .codehilite .mi, .codehilite .il, .codehilite .mo {{ color: #005cc5; }}
+.codehilite .nf, .codehilite .fm {{ color: #6f42c1; font-weight: bold; }}
+.codehilite .nc, .codehilite .nn, .codehilite .ne {{ color: #6f42c1; }}
+.codehilite .nb, .codehilite .bp {{ color: #005cc5; }}
+.codehilite .na, .codehilite .nd {{ color: #6f42c1; }}
+.codehilite .nt {{ color: #22863a; font-weight: bold; }}
+.codehilite .nv, .codehilite .vc, .codehilite .vg, .codehilite .vi, .codehilite .vm {{ color: #e36209; }}
+.codehilite .gd {{ color: #b31d28; background-color: #ffeef0; }}
+.codehilite .gi {{ color: #22863a; background-color: #f0fff4; }}
+
+/* ── Math Formulas ── */
+.math-display {{
+    display: block;
+    margin: 8pt 0;
+    text-align: center;
+    page-break-inside: avoid;
+}}
+.math-display svg {{
+    max-width: 100%;
+    height: auto;
+    display: inline-block;
+}}
+.math-inline {{
+    display: inline-block;
+    vertical-align: middle;
+    line-height: 1;
+}}
+.math-inline svg {{
+    display: inline-block;
+    max-width: 100%;
+}}
+.math-fallback {{
+    font-family: {mono_stack};
+    font-size: 9pt;
+    color: #334155;
+    background: #f8fafc;
+    padding: 1px 4px;
+    border-radius: 3px;
 }}
 
 /* ── Blockquote ── */
@@ -494,6 +608,178 @@ def _generate_pdf(html_string: str, output_path: str, job_id: str = None):
         if handler:
             logger.removeHandler(handler)
 
+def _render_math_svg(expr: str, inline: bool) -> str:
+    """
+    Render a LaTeX math expression to inline SVG using ziamath.
+    Falls back gracefully to escaped code text if the expression cannot be parsed.
+    """
+    expr = expr.strip()
+    if not expr:
+        return ""
+    try:
+        font_size = 11.5 if inline else 13.0
+        math_obj = zm.Latex(expr, inline=inline, size=font_size)
+        svg = math_obj.svg()
+        if inline:
+            yofst = math_obj.getyofst()
+            # yofst is negative when the formula descends below the baseline (e.g. subscripts)
+            return (
+                f'<span class="math-inline" style="vertical-align: {yofst:.2f}px;">'
+                f"{svg}"
+                f"</span>"
+            )
+        return f'<span class="math-display">{svg}</span>'
+    except Exception as e:
+        print(f"Failed to render LaTeX math ({expr[:60]}): {e}", flush=True)
+        escaped = html.escape(expr)
+        if inline:
+            return f'<code class="math-fallback">${escaped}$</code>'
+        return f'<div class="math-display"><code class="math-fallback">$${escaped}$$</code></div>'
+
+
+def _render_code_block_html(code: str, lang: str) -> str:
+    """
+    Render a fenced code block with Pygments syntax highlighting.
+    Mermaid fences are preserved as <pre><code class="language-mermaid">...</code></pre>
+    so _render_mermaid_charts_in_html can convert them into SVGs.
+    """
+    clean_lang = (lang or "").strip().split()[0] if lang and lang.strip() else ""
+    if clean_lang.lower() == "mermaid":
+        return f'<pre><code class="language-mermaid">{html.escape(code)}</code></pre>'
+
+    try:
+        lexer = get_lexer_by_name(clean_lang, stripall=False) if clean_lang else TextLexer()
+    except Exception:
+        lexer = TextLexer()
+
+    formatter = HtmlFormatter(cssclass="codehilite", nowrap=False)
+    highlighted = highlight(code, lexer, formatter)
+    lang_header = f'<div class="code-block-lang">{html.escape(clean_lang)}</div>' if clean_lang else ""
+    return f'<div class="code-block-wrapper">{lang_header}{highlighted}</div>'
+
+
+def _preprocess_markdown_for_pdf(md_text: str):
+    """
+    Extract fenced code blocks (including indented ones inside lists/blockquotes)
+    and LaTeX math expressions ($...$, $$...$$, \\(...\\), \\[...\\]) BEFORE running
+    Python-Markdown so that:
+      1. Indented fenced code blocks are never collapsed into inline <code>.
+      2. Code blocks receive Pygments syntax highlighting.
+      3. Underscores/asterisks/backslashes inside math are never mangled by Markdown.
+      4. Dollar signs inside inline code or fenced code are never treated as math.
+    Returns (processed_markdown, block_replacements, inline_replacements).
+    """
+    block_replacements = {}
+    inline_replacements = {}
+    code_idx = 0
+    math_display_idx = 0
+    math_inline_idx = 0
+
+    # ── 1. Extract fenced code blocks (supports ``` and ~~~, optional leading indent) ──
+    lines = md_text.split("\n")
+    out_lines = []
+    i = 0
+    fence_open_re = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+
+    while i < len(lines):
+        m = fence_open_re.match(lines[i])
+        if m:
+            indent, fence, info = m.group(1), m.group(2), m.group(3).strip()
+            fence_char = fence[0]
+            fence_len = len(fence)
+            close_re = re.compile(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+
+            code_lines = []
+            i += 1
+            while i < len(lines) and not close_re.match(lines[i]):
+                raw_line = lines[i]
+                # Dedent by opening fence's leading whitespace so indented list code stays clean
+                if indent and raw_line.startswith(indent):
+                    raw_line = raw_line[len(indent):]
+                code_lines.append(raw_line)
+                i += 1
+            if i < len(lines):
+                i += 1  # consume closing fence
+
+            token = f"PDFCODEBLOCKPLACEHOLDER{code_idx}END"
+            code_idx += 1
+            block_replacements[token] = _render_code_block_html("\n".join(code_lines), info)
+            if indent:
+                # Keep inside the parent list/blockquote so list numbering is preserved
+                out_lines.append(f"{indent}{token}")
+            else:
+                # Surround with blank lines so Python-Markdown keeps it as a clean block
+                out_lines.append("")
+                out_lines.append(token)
+                out_lines.append("")
+            continue
+
+        out_lines.append(lines[i])
+        i += 1
+
+    text = "\n".join(out_lines)
+
+    # ── 2. Temporarily protect inline code spans (`...` or ``...``) ──
+    inline_code_store = {}
+    ic_idx = 0
+
+    def _protect_inline_code(match: re.Match) -> str:
+        nonlocal ic_idx
+        token = f"PDFINLINECODEPROTECT{ic_idx}END"
+        ic_idx += 1
+        inline_code_store[token] = match.group(0)
+        return token
+
+    text = re.sub(r"(`+)([^\n`]+?)\1", _protect_inline_code, text)
+
+    # ── 3. Extract display math: $$...$$ and \[...\] ──
+    def _replace_display_math(match: re.Match) -> str:
+        nonlocal math_display_idx
+        expr = match.group(1)
+        token = f"PDFMATHDISPLAYPLACEHOLDER{math_display_idx}END"
+        math_display_idx += 1
+        inline_replacements[token] = _render_math_svg(expr, inline=False)
+        return token
+
+    # Match $$...$$ (multi-line or single-line)
+    text = re.sub(r"(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$", _replace_display_math, text)
+    # Match \[...\]
+    text = re.sub(r"\\\[([\s\S]+?)\\\]", _replace_display_math, text)
+
+    # ── 4. Extract inline math: $...$ and \(...\) ──
+    def _replace_inline_math(match: re.Match) -> str:
+        nonlocal math_inline_idx
+        expr = match.group(1)
+        token = f"PDFMATHINLINEPLACEHOLDER{math_inline_idx}END"
+        math_inline_idx += 1
+        inline_replacements[token] = _render_math_svg(expr, inline=True)
+        return token
+
+    text = re.sub(r"(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)(?<!\\)\$", _replace_inline_math, text)
+    text = re.sub(r"\\\((.+?)\\\)", _replace_inline_math, text)
+
+    # ── 5. Restore inline code spans so Markdown renders <code>...</code> normally ──
+    for token, raw_code in inline_code_store.items():
+        text = text.replace(token, raw_code)
+
+    return text, block_replacements, inline_replacements
+
+
+def _restore_pdf_placeholders(html_str: str, block_replacements: dict, inline_replacements: dict) -> str:
+    """Restore pre-rendered code block and math SVG placeholders into converted HTML."""
+    for token, replacement in block_replacements.items():
+        html_str = html_str.replace(f"<p>{token}</p>", replacement)
+        html_str = html_str.replace(token, replacement)
+
+    for token, replacement in inline_replacements.items():
+        # If a display math placeholder was the sole content of a <p>, unwrap the <p>
+        if token.startswith("PDFMATHDISPLAYPLACEHOLDER"):
+            html_str = html_str.replace(f"<p>{token}</p>", f'<div class="math-display">{replacement}</div>')
+        html_str = html_str.replace(token, replacement)
+
+    return html_str
+
+
 def markdown_to_pdf(md_text: str, output_path: str, target_lang: str = "en", job_id: str = None, orientation: str = "portrait") -> str:
     """Convert a Markdown string to a PDF file at output_path."""
     font_css = _get_font_css(target_lang)
@@ -506,10 +792,12 @@ def markdown_to_pdf(md_text: str, output_path: str, target_lang: str = "en", job
     for i, part in enumerate(parts):
         if not part.strip():
             continue
+        processed, block_repl, inline_repl = _preprocess_markdown_for_pdf(part.strip())
         converted = markdown.markdown(
-            part.strip(),
+            processed,
             extensions=["tables", "fenced_code", "nl2br"],
         )
+        converted = _restore_pdf_placeholders(converted, block_repl, inline_repl)
         if i > 0:
             html_parts.append('<div class="page-break"></div>')
         html_parts.append(converted)

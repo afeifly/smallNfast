@@ -39,10 +39,7 @@ export function useTranslateStatus(projectId: number) {
     queryFn: () => api.getTranslateStatus(projectId),
     refetchInterval: (query) => {
       const data = query.state.data;
-      if (data && (data.status === "translated" || data.status === "error")) {
-        return false;
-      }
-      return 2000;
+      return data?.status === "translating" ? 2000 : false;
     },
   });
 }

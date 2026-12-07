@@ -10,6 +10,8 @@ markdown>=3.6
 weasyprint>=60
 pydyf>=0.8.0,<0.11.0
 PyJWT>=2.8.0
+ziamath>=0.13
+pygments>=2.18
 
 
 

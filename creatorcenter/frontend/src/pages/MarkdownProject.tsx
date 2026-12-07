@@ -13,13 +13,15 @@ import LanguageSelector from "../components/LanguageSelector";
 import TranslationProgress from "../components/TranslationProgress";
 import SegmentTable from "../components/SegmentTable";
 import ExportProgressDialog from "../components/ExportProgressDialog";
-import { Eye, PenLine, List, Download, ImageIcon, Scissors, ChevronDown, Check, X, Copy, ExternalLink, Maximize2, Minimize2 } from "lucide-react";
+import { Eye, PenLine, List, Download, ImageIcon, Scissors, ChevronDown, Check, X, Copy, ExternalLink, Maximize2, Minimize2, Save } from "lucide-react";
 import * as React from "react";
 import axios from "axios";
 import mermaid from "mermaid";
 import { remarkMathPlugin, rehypeKatexPlugin } from "../markdown/katex";
 
 type Mode = "preview" | "edit" | "segments";
+
+const AUTO_SAVE_DELAY_MS = 15000;
 
 const PROVIDERS = [
   { id: "minimax", name: "MiniMax" },
@@ -125,7 +127,11 @@ export default function MarkdownProject() {
 
   const [mode, setMode] = useState<Mode>("preview");
   const [content, setContent] = useState("");
+  const latestContentRef = useRef("");
+  const initializedProjectIdRef = useRef<number | null>(null);
   const [saved, setSaved] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [lang, setLang] = useState(project?.target_lang || "");
   const [provider, setProvider] = useState("minimax");
@@ -183,10 +189,21 @@ export default function MarkdownProject() {
   const { data: segData } = useSegments(projectId, page);
   const toggleIgnore = useToggleIgnore(projectId);
 
+  // Hydrate editor content only once per project so background refetches never overwrite active edits
   useEffect(() => {
-    if (project?.markdown_content) setContent(project.markdown_content);
-    if (project?.target_lang) setLang(project.target_lang);
-  }, [project]);
+    if (!project) return;
+    if (initializedProjectIdRef.current !== project.id) {
+      const initial = project.markdown_content || "";
+      initializedProjectIdRef.current = project.id;
+      latestContentRef.current = initial;
+      setContent(initial);
+      setSaved(true);
+      setSaveError(false);
+      if (project.target_lang) setLang(project.target_lang);
+    } else if (!lang && project.target_lang) {
+      setLang(project.target_lang);
+    }
+  }, [project, lang]);
 
   // Auto-refresh segments when translate completes
   useEffect(() => {
@@ -196,31 +213,78 @@ export default function MarkdownProject() {
     }
   }, [status?.status, projectId, qc]);
 
-  // Auto-save on edit
+  // Save markdown content to backend without clobbering in-flight local edits
   const doSave = useCallback(async (text: string) => {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = undefined;
+    }
+    setSaving(true);
+    setSaveError(false);
     try {
       await api.updateMarkdownContent(projectId, text);
-      setSaved(true);
-      qc.invalidateQueries({ queryKey: ["project", projectId] });
+      // Update cached project markdown directly without overwriting local editor state
+      qc.setQueryData(["project", projectId], (prev: any) =>
+        prev ? { ...prev, markdown_content: text } : prev
+      );
       qc.invalidateQueries({ queryKey: ["segments", projectId] });
-    } catch { /* silent */ }
+      // Only mark as saved if the user hasn't typed newer changes while saving
+      if (latestContentRef.current === text) {
+        setSaved(true);
+      }
+      return true;
+    } catch {
+      setSaveError(true);
+      return false;
+    } finally {
+      setSaving(false);
+    }
   }, [projectId, qc]);
+
+  const handleManualSave = useCallback(() => {
+    if (saving) return;
+    void doSave(latestContentRef.current);
+  }, [doSave, saving]);
 
   const handleEditorChange = useCallback((val?: string) => {
     const text = val || "";
+    latestContentRef.current = text;
     setContent(text);
     setSaved(false);
+    setSaveError(false);
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => doSave(text), 2000);
+    saveTimer.current = setTimeout(() => {
+      void doSave(latestContentRef.current);
+    }, AUTO_SAVE_DELAY_MS);
   }, [doSave]);
+
+  // Cmd/Ctrl+S shortcut in edit mode
+  useEffect(() => {
+    if (mode !== "edit") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        handleManualSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mode, handleManualSave]);
+
+  // Warn before closing/reloading if there are unsaved changes
+  useEffect(() => {
+    if (saved) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [saved]);
 
   const handleModeChange = (newMode: Mode) => {
     if (mode === "edit" && !saved) {
-      if (saveTimer.current) {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = undefined;
-      }
-      doSave(content);
+      void doSave(latestContentRef.current);
     }
     setMode(newMode);
   };
@@ -240,10 +304,11 @@ export default function MarkdownProject() {
       try {
         const res = await axios.post("/api/images/upload", form);
         const sizeAttr = width && /^\d/.test(width) ? `width="${width}"` : `width="400"`;
-        const next = content + `\n<img src="${res.data.url}" ${sizeAttr} alt="${file.name}" />\n`;
+        const next = latestContentRef.current + `\n<img src="${res.data.url}" ${sizeAttr} alt="${file.name}" />\n`;
+        latestContentRef.current = next;
         setContent(next);
         setSaved(false);
-        doSave(next);
+        void doSave(next);
       } catch { /* silent */ }
     };
     input.click();
@@ -280,6 +345,13 @@ export default function MarkdownProject() {
   const handleExport = async (exportLang: string) => {
     setExportOpen(false);
     try {
+      if (!saved) {
+        const ok = await doSave(latestContentRef.current);
+        if (!ok) {
+          alert("Please save your markdown changes before exporting.");
+          return;
+        }
+      }
       const orientation = wideMode ? "landscape" : "portrait";
       const res = await api.startExport(projectId, exportLang, orientation);
       setExportJobId(res.job_id);
@@ -368,17 +440,31 @@ export default function MarkdownProject() {
           {/* Edit-only toolbar */}
           {mode === "edit" && (
             <>
-              <span className={`text-xs ${saved ? "text-green-600" : "text-amber-600"}`}>
-                {saved ? "Saved" : "Unsaved"}
+              <span className={`text-xs ${saveError ? "text-red-600" : saving ? "text-blue-600" : saved ? "text-green-600" : "text-amber-600"}`}>
+                {saveError ? "Save failed" : saving ? "Saving..." : saved ? "Saved" : "Unsaved"}
               </span>
+              <button
+                onClick={handleManualSave}
+                disabled={saving || (saved && !saveError)}
+                title="Save changes (Ctrl/Cmd + S)"
+                className={`flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${
+                  saving || (saved && !saveError)
+                    ? "border-gray-200 text-gray-400 bg-gray-50 cursor-default"
+                    : "border-blue-600 bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+                }`}
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? "Saving..." : "Save"}</span>
+              </button>
               <button onClick={handleImageUpload} className="p-1.5 border rounded hover:bg-gray-50" title="Upload image">
                 <ImageIcon className="w-3.5 h-3.5" />
               </button>
               <button onClick={() => {
-                const next = content + "\n---newpage---\n";
+                const next = latestContentRef.current + "\n---newpage---\n";
+                latestContentRef.current = next;
                 setContent(next);
                 setSaved(false);
-                doSave(next);
+                void doSave(next);
               }} className="p-1.5 border rounded hover:bg-gray-50" title="Page break">
                 <Scissors className="w-3.5 h-3.5" />
               </button>
@@ -511,7 +597,7 @@ export default function MarkdownProject() {
       {mode === "preview" && (
         <div className="flex-1 overflow-auto px-4 py-4">
           <div className={`${wideMode ? "max-w-7xl" : "max-w-4xl"} mx-auto border border-gray-200 rounded-lg bg-white p-6 transition-all duration-200`}>
-            <MDEditor.Markdown source={project.markdown_content || "*No content yet*"} components={codeComponent} remarkPlugins={[remarkMathPlugin]} rehypePlugins={[rehypeKatexPlugin]} />
+            <MDEditor.Markdown source={content || "*No content yet*"} components={codeComponent} remarkPlugins={[remarkMathPlugin]} rehypePlugins={[rehypeKatexPlugin]} />
           </div>
         </div>
       )}

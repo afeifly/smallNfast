@@ -25,15 +25,30 @@ def parse_markdown(md_text: str) -> Tuple[List[dict], str]:
             i += 1
             continue
 
-        # Skip code blocks (fenced) — preserve entirely
-        if line.strip().startswith("```"):
+        # Skip code blocks (fenced with ``` or ~~~) — preserve entirely
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence_char = stripped[0]
+            fence_prefix = fence_char * 3
             placeholder_md.append(line)
             i += 1
-            while i < len(lines) and not lines[i].strip().startswith("```"):
+            while i < len(lines) and not lines[i].strip().startswith(fence_prefix):
                 placeholder_md.append(lines[i])
                 i += 1
             if i < len(lines):
-                placeholder_md.append(lines[i])  # closing ```
+                placeholder_md.append(lines[i])  # closing fence
+            i += 1
+            continue
+
+        # Skip multi-line display math blocks ($$ ... $$) — preserve entirely
+        if stripped.startswith("$$") and (stripped == "$$" or not stripped.endswith("$$")):
+            placeholder_md.append(line)
+            i += 1
+            while i < len(lines) and not lines[i].strip().endswith("$$"):
+                placeholder_md.append(lines[i])
+                i += 1
+            if i < len(lines):
+                placeholder_md.append(lines[i])  # closing $$
             i += 1
             continue
 

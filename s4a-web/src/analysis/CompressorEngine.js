@@ -27,7 +27,8 @@ export const STATUS_STRING = { 0: 'Not Ready', 1: 'OK' };
 
 export const UNLOAD_THRESHOLD_RATIO = 0.55;
 export const STOP_THRESHOLD_RATIO = 0.1;
-export const POWER_METER_SUBDEVICE_ID = 0x3510; // 13584
+export const POWER_METER_SUBDEVICE_ID = 0x3510;
+export const ACTIVE_POWER_CHANNEL_ID = 5; // 13584
 
 // ── Default values ───────────────────────────────────────────────────────────
 
@@ -39,6 +40,7 @@ export const DEFAULTS = {
   SUPPLY_VOLTAGE: 400,
   ENERGY_COST_PER_KWH: 0.1,
   CO2_EMMISION_PER_KWH: 0.55,
+  CO2_EMISSION_PER_KWH: 0.55,
   CURRENCY: '\u20AC',
 };
 
@@ -164,6 +166,7 @@ export class Compressor {
     this.CosPRatio = 1;
     this.CosPA0 = 0;
     this.SupplyVoltage = DEFAULTS.SUPPLY_VOLTAGE;
+    this.UseCustomVoltage = false;
     this.CO2EmmisionPerKWh = DEFAULTS.CO2_EMMISION_PER_KWH;
 
     // ── Variable Frequency (VF) parameters ──
@@ -422,50 +425,85 @@ export class Compressor {
     this.VFLinearCoefficientMaxP3A0 = this.VFAirDeliveryMax - xMax * this.VFLinearCoefficientMaxP3;
   }
 
-  /** Set motor power and recompute VF params */
+  /** Set motor power (exact preset or any custom positive kW) and recompute VF params */
   setMotorPower(motorPower) {
-    const idx = MOTOR_POWER_LIST.indexOf(motorPower);
-    if (idx < 0) return false;
+    const val = Number(motorPower);
+    if (!Number.isFinite(val) || val <= 0) return false;
 
+    const exactIdx = MOTOR_POWER_LIST.indexOf(val);
     const pressIdx = SYSTEM_PRESSURE_LIST.indexOf(this.VFSystemPressure);
-    const pi = Math.max(0, pressIdx);
+    if (exactIdx >= 0 && pressIdx >= 0) {
+      this.VFMotorPower = val;
+      this.VFPowerMin = POWER_LIST[pressIdx][exactIdx][INDEX.MIN];
+      this.VFPowerP2 = POWER_LIST[pressIdx][exactIdx][INDEX.P2];
+      this.VFPowerP3 = POWER_LIST[pressIdx][exactIdx][INDEX.P3];
+      this.VFPowerMax = POWER_LIST[pressIdx][exactIdx][INDEX.MAX];
+      this.VFAirDeliveryMin = AIR_DELIVERY_LIST[pressIdx][exactIdx][INDEX.MIN];
+      this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[pressIdx][exactIdx][INDEX.P2];
+      this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[pressIdx][exactIdx][INDEX.P3];
+      this.VFAirDeliveryMax = AIR_DELIVERY_LIST[pressIdx][exactIdx][INDEX.MAX];
+      this.VFCustomCurve = false;
+      this.VFParameterSet = true;
+      this._calculateVFAmpAndLinearCoefficiency();
+      return true;
+    }
 
-    this.VFMotorPower = motorPower;
-    this.VFPowerMin = POWER_LIST[pi][idx][INDEX.MIN];
-    this.VFPowerP2 = POWER_LIST[pi][idx][INDEX.P2];
-    this.VFPowerP3 = POWER_LIST[pi][idx][INDEX.P3];
-    this.VFPowerMax = POWER_LIST[pi][idx][INDEX.MAX];
-    this.VFAirDeliveryMin = AIR_DELIVERY_LIST[pi][idx][INDEX.MIN];
-    this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[pi][idx][INDEX.P2];
-    this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[pi][idx][INDEX.P3];
-    this.VFAirDeliveryMax = AIR_DELIVERY_LIST[pi][idx][INDEX.MAX];
-    this.VFCustomCurve = false;
+    // Nearest preset scaling for arbitrary motor kW (<22 kW, >250 kW, or non-standard)
+    let nearestMotorIdx = 0;
+    let bestMotorDiff = Infinity;
+    for (let i = 0; i < MOTOR_POWER_LIST.length; i++) {
+      const diff = Math.abs(MOTOR_POWER_LIST[i] - val);
+      if (diff < bestMotorDiff) {
+        bestMotorDiff = diff;
+        nearestMotorIdx = i;
+      }
+    }
+    const pi = pressIdx >= 0 ? pressIdx : 0;
+    const scale = val / MOTOR_POWER_LIST[nearestMotorIdx];
+    const r2 = (n) => Math.round(n * 100) / 100;
+
+    this.VFMotorPower = val;
+    this.VFPowerMin = r2(POWER_LIST[pi][nearestMotorIdx][INDEX.MIN] * scale);
+    this.VFPowerP2 = r2(POWER_LIST[pi][nearestMotorIdx][INDEX.P2] * scale);
+    this.VFPowerP3 = r2(POWER_LIST[pi][nearestMotorIdx][INDEX.P3] * scale);
+    this.VFPowerMax = r2(POWER_LIST[pi][nearestMotorIdx][INDEX.MAX] * scale);
+    this.VFAirDeliveryMin = r2(AIR_DELIVERY_LIST[pi][nearestMotorIdx][INDEX.MIN] * scale);
+    this.VFAirDeliveryP2 = r2(AIR_DELIVERY_LIST[pi][nearestMotorIdx][INDEX.P2] * scale);
+    this.VFAirDeliveryP3 = r2(AIR_DELIVERY_LIST[pi][nearestMotorIdx][INDEX.P3] * scale);
+    this.VFAirDeliveryMax = r2(AIR_DELIVERY_LIST[pi][nearestMotorIdx][INDEX.MAX] * scale);
+    this.VFCustomCurve = true;
     this.VFParameterSet = true;
-
     this._calculateVFAmpAndLinearCoefficiency();
     return true;
   }
 
-  /** Set system pressure and recompute VF params */
+  /** Set system pressure (exact preset or any custom positive bar) and recompute VF params */
   setSystemPressure(pressure) {
-    const idx = SYSTEM_PRESSURE_LIST.indexOf(pressure);
-    if (idx < 0) return false;
+    const val = Number(pressure);
+    if (!Number.isFinite(val) || val <= 0) return false;
 
-    const motorIdx = MOTOR_POWER_LIST.indexOf(this.VFMotorPower);
-    const mi = Math.max(0, motorIdx);
+    const exactPressIdx = SYSTEM_PRESSURE_LIST.indexOf(val);
+    const exactMotorIdx = MOTOR_POWER_LIST.indexOf(this.VFMotorPower);
+    if (exactPressIdx >= 0 && exactMotorIdx >= 0) {
+      this.VFSystemPressure = val;
+      this.VFPowerMin = POWER_LIST[exactPressIdx][exactMotorIdx][INDEX.MIN];
+      this.VFPowerP2 = POWER_LIST[exactPressIdx][exactMotorIdx][INDEX.P2];
+      this.VFPowerP3 = POWER_LIST[exactPressIdx][exactMotorIdx][INDEX.P3];
+      this.VFPowerMax = POWER_LIST[exactPressIdx][exactMotorIdx][INDEX.MAX];
+      this.VFAirDeliveryMin = AIR_DELIVERY_LIST[exactPressIdx][exactMotorIdx][INDEX.MIN];
+      this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[exactPressIdx][exactMotorIdx][INDEX.P2];
+      this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[exactPressIdx][exactMotorIdx][INDEX.P3];
+      this.VFAirDeliveryMax = AIR_DELIVERY_LIST[exactPressIdx][exactMotorIdx][INDEX.MAX];
+      this.VFCustomCurve = false;
+      this.VFParameterSet = true;
+      this._calculateVFAmpAndLinearCoefficiency();
+      return true;
+    }
 
-    this.VFSystemPressure = pressure;
-    this.VFPowerMin = POWER_LIST[idx][mi][INDEX.MIN];
-    this.VFPowerP2 = POWER_LIST[idx][mi][INDEX.P2];
-    this.VFPowerP3 = POWER_LIST[idx][mi][INDEX.P3];
-    this.VFPowerMax = POWER_LIST[idx][mi][INDEX.MAX];
-    this.VFAirDeliveryMin = AIR_DELIVERY_LIST[idx][mi][INDEX.MIN];
-    this.VFAirDeliveryP2 = AIR_DELIVERY_LIST[idx][mi][INDEX.P2];
-    this.VFAirDeliveryP3 = AIR_DELIVERY_LIST[idx][mi][INDEX.P3];
-    this.VFAirDeliveryMax = AIR_DELIVERY_LIST[idx][mi][INDEX.MAX];
-    this.VFCustomCurve = false;
+    // Store custom pressure and keep/scale nearest preset curve
+    this.VFSystemPressure = val;
+    this.VFCustomCurve = true;
     this.VFParameterSet = true;
-
     this._calculateVFAmpAndLinearCoefficiency();
     return true;
   }
@@ -605,6 +643,7 @@ export class Compressor {
     c.NoLoadAirDelivery = this.NoLoadAirDelivery;
     c.AirDeliveryUnit = this.AirDeliveryUnit;
     c.SupplyVoltage = this.SupplyVoltage;
+    c.UseCustomVoltage = this.UseCustomVoltage;
     c.CO2EmmisionPerKWh = this.CO2EmmisionPerKWh;
     c.CosPRatio = this.CosPRatio;
     c.CosPA0 = this.CosPA0;
@@ -641,6 +680,65 @@ export class Compressor {
     c._calculateVFAmpAndLinearCoefficiency();
     return c;
   }
+
+  /** Serialize configuration fields to a plain JSON-safe object (for Workers & storage). */
+  toJSON() {
+    return {
+      Type: this.Type,
+      Status: this.Status,
+      Selected: this.Selected,
+      Description: this.Description,
+      Unit: this.Unit,
+      inputChannelId: this.inputChannelId,
+      flowChannelId: this.flowChannelId,
+      flowChannelUnit: this.flowChannelUnit,
+      pairedCurrentChannelId: this.pairedCurrentChannelId,
+      channelMin: this.channelMin,
+      channelMax: this.channelMax,
+      hasPowerChannel: this.hasPowerChannel,
+      isFlowChannel: this.isFlowChannel,
+      CosP: this.CosP,
+      FullLoadCurrent: this.FullLoadCurrent,
+      UnLoadCurrent: this.UnLoadCurrent,
+      NoLoadCurrent: this.NoLoadCurrent,
+      FullLoadCosP: this.FullLoadCosP,
+      UnLoadCosP: this.UnLoadCosP,
+      NoLoadCosP: this.NoLoadCosP,
+      FullLoadCurrentThreshold: this.FullLoadCurrentThreshold,
+      UnLoadCurrentThreshold: this.UnLoadCurrentThreshold,
+      NoLoadCurrentThreshold: this.NoLoadCurrentThreshold,
+      FullLoadAirDelivery: this.FullLoadAirDelivery,
+      UnLoadAirDelivery: this.UnLoadAirDelivery,
+      NoLoadAirDelivery: this.NoLoadAirDelivery,
+      AirDeliveryUnit: this.AirDeliveryUnit,
+      SupplyVoltage: this.SupplyVoltage,
+      UseCustomVoltage: this.UseCustomVoltage,
+      CO2EmmisionPerKWh: this.CO2EmmisionPerKWh,
+      VFMotorPower: this.VFMotorPower,
+      VFSystemPressure: this.VFSystemPressure,
+      VFPowerMin: this.VFPowerMin,
+      VFPowerP2: this.VFPowerP2,
+      VFPowerP3: this.VFPowerP3,
+      VFPowerMax: this.VFPowerMax,
+      VFAirDeliveryMin: this.VFAirDeliveryMin,
+      VFAirDeliveryP2: this.VFAirDeliveryP2,
+      VFAirDeliveryP3: this.VFAirDeliveryP3,
+      VFAirDeliveryMax: this.VFAirDeliveryMax,
+      VFAirDeliveryUnit: this.VFAirDeliveryUnit,
+      VFCosPhi: this.VFCosPhi,
+      VFParameterSet: this.VFParameterSet,
+      VFCustomCurve: this.VFCustomCurve,
+    };
+  }
+
+  /** Rehydrate a Compressor instance from a plain object produced by `toJSON()`. */
+  static fromJSON(raw) {
+    const c = new Compressor();
+    if (!raw || typeof raw !== 'object') return c;
+    Object.assign(c, raw);
+    c._calculateVFAmpAndLinearCoefficiency();
+    return c;
+  }
 }
 
 // ── Utility & Discovery ──────────────────────────────────────────────────────
@@ -660,19 +758,46 @@ export function createDefaultCompressor(type = COMPRESSOR_TYPE_LOAD_UNLOAD) {
 /**
  * Build a subdevice/sensor identity key to pair Power Meter (0x3510) current + power channels
  * on the same physical meter, mirroring CAA CompressorSettingDialog.addChannels().
+ * Supports all CSD firmware encodings: plain 0x3510, 0x3510 + slaveAddress, and
+ * 0x8000 + 0x3510 + slaveAddress.
  */
 function getPowerMeterGroupKey(ch) {
   if (!ch) return null;
   const subId = ch.sub_device_id;
   if (subId != null && subId !== 0) {
-    let baseSubId = subId;
-    if (baseSubId > 32768) baseSubId -= 32768;
-    if (ch.slave_address) baseSubId -= ch.slave_address;
-    if (baseSubId === POWER_METER_SUBDEVICE_ID || subId === POWER_METER_SUBDEVICE_ID) {
+    const stripped = subId > 32768 ? subId - 32768 : subId;
+    const slave = ch.slave_address || 0;
+    const isPowerMeter =
+      subId === POWER_METER_SUBDEVICE_ID ||
+      stripped === POWER_METER_SUBDEVICE_ID ||
+      (stripped - slave) === POWER_METER_SUBDEVICE_ID;
+    if (isPowerMeter) {
       return `pm_${ch.file_index ?? 0}_${ch.new_device_id ?? 0}_${subId}_${ch.sensor_id ?? 0}`;
     }
   }
   return null;
+}
+
+/**
+ * Pick the Total Active Power (kW) channel for a 0x3510 Power Meter group.
+ * Mirrors CAA CompressorSettingDialog.java: prioritize header_channel_id === 5
+ * (ACTIVE_POWER_CHANNEL_ID), falling back to non-per-phase kW channels when
+ * header_channel_id is absent (e.g. CSV or synthetic channels).
+ */
+function selectActivePowerChannel(powerGroup) {
+  if (!powerGroup || powerGroup.length === 0) return null;
+  const exactActive = powerGroup.find((pch) => pch.header_channel_id === ACTIVE_POWER_CHANNEL_ID);
+  if (exactActive) return exactActive;
+
+  // If CSD header_channel_id is populated on all channels in the group and none is 5,
+  // do not silently mis-pair a per-phase kW channel unless there is no other signal.
+  const withoutHeaderId = powerGroup.filter((pch) => !pch.header_channel_id);
+  const candidates = withoutHeaderId.length > 0 ? withoutHeaderId : powerGroup;
+  const totalNamed = candidates.find((pch) => {
+    const label = `${pch.logic_channel_description || ''} ${pch.full_channel_name || ''}`;
+    return !/\b(l[123]|p[123]|phase\s*[123a-c])\b/i.test(label);
+  });
+  return totalNamed || candidates[0];
 }
 
 /**
@@ -686,12 +811,21 @@ export function discoverCompressorsFromChannels(channels = [], existingCompresso
   const currentChs = channels.filter((ch) => isCurrentUnit(ch.unit_in_ascii));
   const powerChs = channels.filter((ch) => isPowerUnit(ch.unit_in_ascii));
 
-  // Map Power Meter groups that have an Active Power (kW) channel so we pair A -> kW
-  const powerByMeterGroup = new Map();
+  // Group all Power Meter kW channels by physical meter key so we can pick Total Active Power (channelID === 5)
+  const powerGroupsByMeterKey = new Map();
   for (const pch of powerChs) {
     const pmKey = getPowerMeterGroupKey(pch);
-    if (pmKey && !powerByMeterGroup.has(pmKey)) {
-      powerByMeterGroup.set(pmKey, pch);
+    if (pmKey) {
+      if (!powerGroupsByMeterKey.has(pmKey)) powerGroupsByMeterKey.set(pmKey, []);
+      powerGroupsByMeterKey.get(pmKey).push(pch);
+    }
+  }
+
+  const powerByMeterGroup = new Map();
+  for (const [pmKey, group] of powerGroupsByMeterKey.entries()) {
+    const chosen = selectActivePowerChannel(group);
+    if (chosen) {
+      powerByMeterGroup.set(pmKey, chosen);
     }
   }
 
@@ -709,7 +843,8 @@ export function discoverCompressorsFromChannels(channels = [], existingCompresso
       cloned.hasPowerChannel = isPower;
       cloned.isFlowChannel = false;
       cloned.pairedCurrentChannelId = pairedCurrentId;
-      cloned.SupplyVoltage = voltage;
+      cloned.SupplyVoltage = existing.UseCustomVoltage ? existing.SupplyVoltage : voltage;
+      cloned.UseCustomVoltage = Boolean(existing.UseCustomVoltage);
       cloned.AirDeliveryUnit = existing.AirDeliveryUnit || airDeliveryUnit;
       cloned._calculateVFAmpAndLinearCoefficiency();
       return cloned;
@@ -723,7 +858,9 @@ export function discoverCompressorsFromChannels(channels = [], existingCompresso
     comp.pairedCurrentChannelId = pairedCurrentId;
     comp.SupplyVoltage = voltage;
     comp.AirDeliveryUnit = airDeliveryUnit;
-    comp.FullLoadAirDelivery = 10;
+    // CAA parity (Compressor.DEFAULT_AIR_DELIVERY = 0): do not fabricate fake air volume
+    // before the user enters the compressor's nameplate FAD.
+    comp.FullLoadAirDelivery = DEFAULTS.AIR_DELIVERY;
     comp.initThresholdsFromRange(primaryCh.min, primaryCh.max, isPower);
     comp._calculateVFAmpAndLinearCoefficiency();
     return comp;
@@ -735,6 +872,13 @@ export function discoverCompressorsFromChannels(channels = [], existingCompresso
     if (pairedPower) {
       if (!usedPowerChannelIds.has(pairedPower.channel_id)) {
         usedPowerChannelIds.add(pairedPower.channel_id);
+        // If Total Active Power (channelID === 5) was paired on this meter, mark sibling
+        // per-phase kW channels on the same meter as consumed so they are not double-counted.
+        if (pairedPower.header_channel_id === ACTIVE_POWER_CHANNEL_ID) {
+          for (const sibling of (powerGroupsByMeterKey.get(pmKey) || [])) {
+            usedPowerChannelIds.add(sibling.channel_id);
+          }
+        }
         discovered.push(buildOrReuse(pairedPower, true, cch.channel_id));
       }
       continue;
@@ -744,6 +888,14 @@ export function discoverCompressorsFromChannels(channels = [], existingCompresso
 
   for (const pch of powerChs) {
     if (usedPowerChannelIds.has(pch.channel_id)) continue;
+    const pmKey = getPowerMeterGroupKey(pch);
+    if (pmKey) {
+      const chosen = powerByMeterGroup.get(pmKey);
+      if (chosen && chosen.header_channel_id === ACTIVE_POWER_CHANNEL_ID && chosen.channel_id !== pch.channel_id) {
+        // Skip auxiliary per-phase kW channel when Total Active Power (ch 5) exists on this meter
+        continue;
+      }
+    }
     usedPowerChannelIds.add(pch.channel_id);
     discovered.push(buildOrReuse(pch, true, null));
   }

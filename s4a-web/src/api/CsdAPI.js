@@ -78,6 +78,7 @@ const PROTOCOL_DEVICE_TYPE = 3060;
 const CH_NEW_DEVICE_ID = 868;
 const CH_SUB_DEVICE_ID = 872;
 const CH_SENSOR_ID = 876;
+const CH_CHANNEL_ID = 880;
 const CH_SLAVE_ADDRESS = 885;
 
 // ── Module state ──────────────────────────────────────────────────────────────
@@ -429,6 +430,7 @@ async function _parseHeaders(file, target, buffer) {
     const newDeviceID = ch.getInt32(CH_NEW_DEVICE_ID, false);
     const subDeviceID = ch.getInt32(CH_SUB_DEVICE_ID, false);
     const sensorID = ch.getInt32(CH_SENSOR_ID, false);
+    const headerChannelID = ch.getInt32(CH_CHANNEL_ID, false);
     const slaveAddress = target.fileVersion > 4 ? ch.getInt8(CH_SLAVE_ADDRESS) : 0;
 
     const fullName = _buildFullChannelName(
@@ -453,6 +455,7 @@ async function _parseHeaders(file, target, buffer) {
       channel_number: channelNumber,
       new_device_id: newDeviceID,
       sub_device_id: subDeviceID,
+      header_channel_id: headerChannelID,
       slave_address: slaveAddress,
       device_description: devDesc,
       logic_channel_description: desc,
@@ -1955,6 +1958,7 @@ const CsdAPI = {
         sensor_id: ch.sensor_id,
         sub_device_id: ch.sub_device_id,
         new_device_id: ch.new_device_id,
+        header_channel_id: ch.header_channel_id,
         channel_number: ch.channel_number,
         slave_address: ch.slave_address,
         pref: ch.pref,

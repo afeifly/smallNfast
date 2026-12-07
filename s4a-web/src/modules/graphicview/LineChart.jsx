@@ -36,7 +36,7 @@ class LineChart extends Component {
   }
 
   render() {
-    const { chartController, svgOverlay = null } = this.props;
+    const { chartController } = this.props;
     const isLoaded = this.state.fileLoaded || (TestAPI.isFileLoaded && TestAPI.isFileLoaded());
     const placeholderText = isLoaded
       ? (intl.get('GV_NO_CHANNEL_SELECTED') || 'No channel selected')
@@ -48,7 +48,6 @@ class LineChart extends Component {
           <AxisSeries ref={this.AxisSeriesRef} chartController={ chartController }/>;
           <LegendSvgGroup ref={this.LegendGroupRef} chartController={ chartController} />
           <SplineGroup ref={this.SplineGroupRef} hideTimePeriod={ this.hideTimePeriod } chartController={ chartController }/>;
-          {svgOverlay}
         </svg>
         <TimePeriod ref={this.TimePeriodRef} chartController={ chartController }/>
         <div className="chart-placeholder">

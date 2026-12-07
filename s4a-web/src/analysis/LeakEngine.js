@@ -9,6 +9,7 @@
  */
 
 import {
+  Compressor,
   COMPRESSOR_TYPE_VARIABLE_FREQUENCY,
   DEFAULTS,
 } from './CompressorEngine.js';
@@ -143,14 +144,76 @@ export function getEnergyCostRateAtTimestamp(timestampMs, options = {}) {
   return options.energyCostPerKwh ?? DEFAULTS.ENERGY_COST_PER_KWH;
 }
 
+// ── Variable-Interval & Gap-Safe Δt Tracker ──────────────────────────────────
+
+/**
+ * Track per-sample integration duration `dtSec` from consecutive timestamps while
+ * protecting against power-loss / logging gaps and supporting variable-interval or
+ * multi-rate stitched logs (CSV / STDB / multi-CSD).
+ *
+ * - Uniform logs (t[i] - t[i-1] === sampleIntervalSec): returns `sampleIntervalSec` identically.
+ * - Variable intervals within 2× cadence: integrates exact `rawDt`.
+ * - Steady rate change (e.g. stitched 1s + 10s logs where `rawDt` repeats): adapts cadence.
+ * - One-off power-loss / logger-off gap (`rawDt > cadence * 2`): clamps to `cadence`
+ *   so offline gaps are never billed as fake energy or air volume.
+ */
+function createDeltaTracker(defaultSampleIntervalSec) {
+  const baseSec = (Number.isFinite(defaultSampleIntervalSec) && defaultSampleIntervalSec > 0)
+    ? defaultSampleIntervalSec
+    : 1;
+  let prevTs = null;
+  let prevRawDtSec = null;
+  let cadenceSec = baseSec;
+
+  return function nextDtSec(timestampMs) {
+    if (!Number.isFinite(timestampMs)) return cadenceSec;
+    if (prevTs == null) {
+      prevTs = timestampMs;
+      return cadenceSec;
+    }
+    const rawDtSec = (timestampMs - prevTs) / 1000;
+    prevTs = timestampMs;
+
+    if (!(rawDtSec > 0)) {
+      return cadenceSec;
+    }
+
+    let dtSec;
+    if (rawDtSec <= cadenceSec * 2) {
+      dtSec = rawDtSec;
+      // Smoothly follow steady cadence changes (e.g. 1s → 2s or 10s → 1s)
+      if (prevRawDtSec != null && Math.abs(rawDtSec - prevRawDtSec) <= Math.max(0.05, rawDtSec * 0.15)) {
+        cadenceSec = rawDtSec;
+      }
+    } else if (
+      rawDtSec <= 3600 &&
+      prevRawDtSec != null &&
+      Math.abs(rawDtSec - prevRawDtSec) <= Math.max(0.05, rawDtSec * 0.15)
+    ) {
+      // Two consecutive matching intervals at a slower logging rate (stitched multi-rate file)
+      cadenceSec = rawDtSec;
+      dtSec = rawDtSec;
+    } else {
+      // Power-loss / logger-off gap: do not integrate across missing time
+      dtSec = cadenceSec;
+    }
+
+    prevRawDtSec = rawDtSec;
+    return dtSec;
+  };
+}
+
 // ── Internal Per-Compressor Incremental Accumulator ──────────────────────────
 
 function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}) {
-  const voltage = options.voltage ?? compressor.SupplyVoltage ?? DEFAULTS.SUPPLY_VOLTAGE;
+  const voltage = (compressor.UseCustomVoltage && compressor.SupplyVoltage > 0)
+    ? compressor.SupplyVoltage
+    : (options.voltage ?? compressor.SupplyVoltage ?? DEFAULTS.SUPPLY_VOLTAGE);
   const workHourPerYear = options.workHourPerYear ?? WORKING_HOUR_PER_YEAR;
   const targetFlowUnit = options.targetFlowUnit || compressor.AirDeliveryUnit || 'm\u00B3/h';
-  const srateHour = sampleIntervalSec / 3600;
-  const voltSqrt3HourDiv1000 = voltage * SQRT3 * srateHour / 1000;
+  const voltSqrt3Div1000 = (voltage * SQRT3) / 1000;
+  const nextElecDtSec = createDeltaTracker(sampleIntervalSec);
+  const nextFlowDtSec = createDeltaTracker(sampleIntervalSec);
 
   compressor.SupplyVoltage = voltage;
   compressor._calculateVFAmpAndLinearCoefficiency();
@@ -168,7 +231,7 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
 
   // Linear cos φ setup for Fixed Speed current channels
   let calCosP = false;
-  let baseCosP = compressor.CosP || 0.85;
+  let baseCosP = compressor.CosP || DEFAULTS.FULL_LOAD_COSP;
   if (
     !compressor.hasPowerChannel &&
     compressor.Type !== COMPRESSOR_TYPE_VARIABLE_FREQUENCY &&
@@ -214,6 +277,11 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
   let unLoadEnergyKwh = 0;
   let noLoadEnergyKwh = 0;
 
+  // 24-hour local-hour energy buckets for instant (<1 ms) Stage-2 tariff/cost recomputation
+  const hourlyFullEnergyKwh = new Float64Array(24);
+  const hourlyUnLoadEnergyKwh = new Float64Array(24);
+  const hourlyNoLoadEnergyKwh = new Float64Array(24);
+
   let fullLoadCost = 0;
   let unLoadCost = 0;
   let noLoadCost = 0;
@@ -226,12 +294,13 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
   let previousIsUnLoad = false;
   let previousIsNoLoad = true;
 
-  // Flow accumulators (either from electrical curve OR from assigned flow channel)
-  let sumCalcFlow = 0;
+  // Flow accumulators (time-weighted: sum of flowRate * dtSec)
+  let sumCalcFlowSec = 0;
   let maxCalcFlow = -Infinity;
   let minCalcFlow = Infinity;
 
-  let sumAssignedFlow = 0;
+  let sumAssignedFlowSec = 0;
+  let validAssignedFlowSeconds = 0;
   let numValidAssignedFlow = 0;
   let maxAssignedFlow = -Infinity;
   let minAssignedFlow = Infinity;
@@ -243,6 +312,8 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
   function feedElectricalSample(timestampMs, rawValue) {
     if (rawValue == null || !Number.isFinite(rawValue)) return null;
     const value = rawValue < 0 ? 0 : rawValue;
+    const dtSec = nextElecDtSec(timestampMs);
+    const dtHour = dtSec / 3600;
 
     let theCosP = baseCosP;
     if (calCosP) {
@@ -271,35 +342,39 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
       if (compressor.Type === COMPRESSOR_TYPE_VARIABLE_FREQUENCY) {
         const flowRateInM3PerMin = (value * ratioToM3PerHour(calcFlowSrcUnit)) / 60;
         const powerKw = calculatePowerBasedOnFlow(flowRateInM3PerMin, compressor);
-        energyKwh = powerKw * srateHour;
+        energyKwh = powerKw * dtHour;
       } else if (state === 'full') {
-        energyKwh = compressor.FullLoadCurrent * voltSqrt3HourDiv1000 * (compressor.FullLoadCosP || baseCosP);
+        energyKwh = compressor.FullLoadCurrent * voltSqrt3Div1000 * dtHour * (compressor.FullLoadCosP || baseCosP);
       } else if (state === 'unload') {
-        energyKwh = compressor.UnLoadCurrent * voltSqrt3HourDiv1000 * (compressor.UnLoadCosP || baseCosP);
+        energyKwh = compressor.UnLoadCurrent * voltSqrt3Div1000 * dtHour * (compressor.UnLoadCosP || baseCosP);
       }
     } else if (compressor.hasPowerChannel) {
-      energyKwh = value * srateHour;
+      energyKwh = value * dtHour;
     } else {
-      energyKwh = value * voltSqrt3HourDiv1000 * theCosP;
+      energyKwh = value * voltSqrt3Div1000 * dtHour * theCosP;
     }
 
     const kwhRate = getEnergyCostRateAtTimestamp(timestampMs, options);
     const sampleCost = energyKwh * kwhRate;
+    const hourBucket = Number.isFinite(timestampMs) ? new Date(timestampMs).getHours() : 0;
 
     if (state === 'full') {
-      fullLoadSeconds += sampleIntervalSec;
+      fullLoadSeconds += dtSec;
       fullLoadEnergyKwh += energyKwh;
+      hourlyFullEnergyKwh[hourBucket] += energyKwh;
       fullLoadCost += sampleCost;
     } else if (state === 'unload') {
-      unLoadSeconds += sampleIntervalSec;
+      unLoadSeconds += dtSec;
       unLoadEnergyKwh += energyKwh;
+      hourlyUnLoadEnergyKwh[hourBucket] += energyKwh;
       unLoadCost += sampleCost;
     } else {
-      noLoadSeconds += sampleIntervalSec;
+      noLoadSeconds += dtSec;
       noLoadEnergyKwh += energyKwh;
+      hourlyNoLoadEnergyKwh[hourBucket] += energyKwh;
       noLoadCost += sampleCost;
     }
-    validSeconds += sampleIntervalSec;
+    validSeconds += dtSec;
     numValidElectrical++;
 
     // Calculated flow rate in `calcFlowSrcUnit`
@@ -314,7 +389,7 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
       flowRate = compressor.FullLoadAirDelivery;
     }
 
-    sumCalcFlow += flowRate;
+    sumCalcFlowSec += flowRate * dtSec;
     if (flowRate > maxCalcFlow) maxCalcFlow = flowRate;
     if (flowRate < minCalcFlow) minCalcFlow = flowRate;
 
@@ -347,10 +422,12 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
    * Feed a single sample from the compressor's assigned flow channel (if bound),
    * returning the instantaneous flow converted to `targetFlowUnit`.
    */
-  function feedAssignedFlowSample(rawValue) {
+  function feedAssignedFlowSample(rawValue, timestampMs) {
     if (rawValue == null || !Number.isFinite(rawValue)) return null;
     const v = rawValue < 0 ? 0 : rawValue;
-    sumAssignedFlow += v;
+    const dtSec = nextFlowDtSec(timestampMs);
+    sumAssignedFlowSec += v * dtSec;
+    validAssignedFlowSeconds += dtSec;
     numValidAssignedFlow++;
     if (v > maxAssignedFlow) maxAssignedFlow = v;
     if (v < minAssignedFlow) minAssignedFlow = v;
@@ -396,31 +473,31 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
     compressor.SpecificPowerUnit = `kWh/${consumptionUnit}`;
 
     // Populate flow & air delivery metrics (prefer assigned flow channel when present & valid)
-    if (hasAssignedFlow && numValidAssignedFlow > 0) {
+    if (hasAssignedFlow && numValidAssignedFlow > 0 && validAssignedFlowSeconds > 0) {
       const flowRatio = ratioToM3PerHour(assignedFlowSrcUnit) / ratioToM3PerHour(targetFlowUnit);
-      compressor.AverageFlow = (sumAssignedFlow / numValidAssignedFlow) * flowRatio;
+      compressor.AverageFlow = (sumAssignedFlowSec / validAssignedFlowSeconds) * flowRatio;
       compressor.MaxFlow = (maxAssignedFlow === -Infinity ? 0 : maxAssignedFlow) * flowRatio;
       compressor.MinFlow = (minAssignedFlow === Infinity ? 0 : minAssignedFlow) * flowRatio;
 
-      const totalM3 = sumAssignedFlow * srateHour * ratioToM3PerHour(assignedFlowSrcUnit);
+      const totalM3 = (sumAssignedFlowSec / 3600) * ratioToM3PerHour(assignedFlowSrcUnit);
       compressor.TotalAirDeliveryM3 = totalM3;
       compressor.TotalAirDeliveryAmount = targetVolumeRatioToM3 > 0 ? totalM3 / targetVolumeRatioToM3 : totalM3;
-    } else if (numValidElectrical > 0) {
+    } else if (numValidElectrical > 0 && validSeconds > 0) {
       const flowRatio = ratioToM3PerHour(calcFlowSrcUnit) / ratioToM3PerHour(targetFlowUnit);
-      // CAA standard: divide by ALL valid records in the measurement period, not just running samples
-      compressor.AverageFlow = (sumCalcFlow / numValidElectrical) * flowRatio;
+      // CAA standard: divide by ALL valid time in the measurement period, not just running time
+      compressor.AverageFlow = (sumCalcFlowSec / validSeconds) * flowRatio;
       compressor.MaxFlow = (maxCalcFlow === -Infinity ? 0 : maxCalcFlow) * flowRatio;
       compressor.MinFlow = (minCalcFlow === Infinity ? 0 : minCalcFlow) * flowRatio;
 
-      // Exact unit conversion: sumCalcFlow * srateHour * ratioToM3PerHour(srcUnit) = m³
+      // Exact unit conversion: (sumCalcFlowSec / 3600) * ratioToM3PerHour(srcUnit) = m³
       // (Fixes the 60× m³/min bug for Variable Frequency compressors)
-      const totalM3 = sumCalcFlow * srateHour * ratioToM3PerHour(calcFlowSrcUnit);
+      const totalM3 = (sumCalcFlowSec / 3600) * ratioToM3PerHour(calcFlowSrcUnit);
       compressor.TotalAirDeliveryM3 = totalM3;
       compressor.TotalAirDeliveryAmount = targetVolumeRatioToM3 > 0 ? totalM3 / targetVolumeRatioToM3 : totalM3;
     }
 
     // 1-year projection
-    const effectiveSeconds = validSeconds > 0 ? validSeconds : numValidAssignedFlow * sampleIntervalSec;
+    const effectiveSeconds = validSeconds > 0 ? validSeconds : validAssignedFlowSeconds;
     const yearRatio = effectiveSeconds > 0 ? (workHourPerYear * 3600) / effectiveSeconds : 0;
     compressor.yearRatio = yearRatio;
 
@@ -452,12 +529,44 @@ function createCompressorAccumulator(compressor, sampleIntervalSec, options = {}
     return compressor;
   }
 
+  function getRawSummary() {
+    return {
+      compressorJson: typeof compressor.toJSON === 'function' ? compressor.toJSON() : { ...compressor },
+      hasAssignedFlow,
+      assignedFlowSrcUnit,
+      calcFlowSrcUnit,
+      fullLoadSeconds,
+      unLoadSeconds,
+      noLoadSeconds,
+      validSeconds,
+      numValidElectrical,
+      fullLoadEnergyKwh,
+      unLoadEnergyKwh,
+      noLoadEnergyKwh,
+      hourlyFullEnergyKwh: Array.from(hourlyFullEnergyKwh),
+      hourlyUnLoadEnergyKwh: Array.from(hourlyUnLoadEnergyKwh),
+      hourlyNoLoadEnergyKwh: Array.from(hourlyNoLoadEnergyKwh),
+      numLoadChanges,
+      numLoadUnloadCycles,
+      numStarts,
+      sumCalcFlowSec,
+      maxCalcFlow: maxCalcFlow === -Infinity ? 0 : maxCalcFlow,
+      minCalcFlow: minCalcFlow === Infinity ? 0 : minCalcFlow,
+      sumAssignedFlowSec,
+      validAssignedFlowSeconds,
+      numValidAssignedFlow,
+      maxAssignedFlow: maxAssignedFlow === -Infinity ? 0 : maxAssignedFlow,
+      minAssignedFlow: minAssignedFlow === Infinity ? 0 : minAssignedFlow,
+    };
+  }
+
   return {
     compressor,
     hasAssignedFlow,
     feedElectricalSample,
     feedAssignedFlowSample,
     finalize,
+    getRawSummary,
   };
 }
 
@@ -487,7 +596,7 @@ export function analyzeCompressorChannel(
   if (acc.hasAssignedFlow && options.flowChannelData) {
     for (let i = 0; i < options.flowChannelData.length; i++) {
       const r = options.flowChannelData[i];
-      if (r) acc.feedAssignedFlowSample(r.value);
+      if (r) acc.feedAssignedFlowSample(r.value, r.timestampMs);
     }
   }
   return acc.finalize();
@@ -629,7 +738,7 @@ export function buildSystemComparison(systemTotals, systemFlowResult) {
   const systemLeakageCost = hasLeakBaseline ? systemFlowResult.totalLeakage * effectiveUnitCost : 0;
   const systemLeakageCostOneYear = hasLeakBaseline ? systemFlowResult.totalLeakageOneYear * effectiveUnitCost : 0;
 
-  const airDeliveryDeltaPct = yAir > 0 ? (xAir - yAir) / yAir : null;
+  const airDeliveryDeltaPct = (yAir > 0 && xAir > 0) ? (xAir - yAir) / yAir : null;
 
   return {
     flowUnit: systemTotals.flowUnit,
@@ -700,7 +809,7 @@ export function analyzeSystem(compressors, channelDataMap, sampleIntervalSec, op
       for (let i = 0; i < flowData.length; i++) {
         const r = flowData[i];
         if (!r) continue;
-        const instFlow = acc.feedAssignedFlowSample(r.value);
+        const instFlow = acc.feedAssignedFlowSample(r.value, r.timestampMs);
         if (instFlow != null && Number.isFinite(r.timestampMs)) {
           sumFlowByTimestamp.set(r.timestampMs, (sumFlowByTimestamp.get(r.timestampMs) || 0) + instFlow);
         }
@@ -752,21 +861,23 @@ export function analyzeSystemFlowChannel(channelData, sampleIntervalSec, options
   const airUnitCost = options.airUnitCost ?? 0;
   const workHourPerYear = options.workHourPerYear ?? WORKING_HOUR_PER_YEAR;
 
-  let sumFlow = 0;
+  let sumFlowSec = 0;
   let numValid = 0;
   let maxFlow = -Infinity;
   let minFlow = Infinity;
   let totalSeconds = 0;
+  const nextDtSec = createDeltaTracker(sampleIntervalSec);
 
   for (const r of (channelData || [])) {
     const v = r ? r.value : null;
     if (v == null || !Number.isFinite(v)) continue;
     const clamped = v < 0 ? 0 : v;
-    sumFlow += clamped;
+    const dtSec = nextDtSec(r.timestampMs);
+    sumFlowSec += clamped * dtSec;
     numValid++;
     if (clamped > maxFlow) maxFlow = clamped;
     if (clamped < minFlow) minFlow = clamped;
-    totalSeconds += sampleIntervalSec;
+    totalSeconds += dtSec;
   }
 
   if (numValid === 0 || totalSeconds <= 0) {
@@ -783,15 +894,14 @@ export function analyzeSystemFlowChannel(channelData, sampleIntervalSec, options
   }
 
   const hours = totalSeconds / 3600;
-  const srateHour = sampleIntervalSec / 3600;
   const flowRatio = ratioToM3PerHour(srcFlowUnit) / ratioToM3PerHour(targetFlowUnit);
   const targetVolumeRatioToM3 = ratioToM3BasedOnFlowUnit(targetFlowUnit);
 
-  const averageFlow = (sumFlow / numValid) * flowRatio;
+  const averageFlow = (sumFlowSec / totalSeconds) * flowRatio;
   const convertedMax = (maxFlow === -Infinity ? 0 : maxFlow) * flowRatio;
   const convertedMin = (minFlow === Infinity ? 0 : minFlow) * flowRatio;
 
-  const totalAirDeliveryM3 = sumFlow * srateHour * ratioToM3PerHour(srcFlowUnit);
+  const totalAirDeliveryM3 = (sumFlowSec / 3600) * ratioToM3PerHour(srcFlowUnit);
   const totalAirDelivery = targetVolumeRatioToM3 > 0
     ? totalAirDeliveryM3 / targetVolumeRatioToM3
     : totalAirDeliveryM3;
@@ -868,16 +978,20 @@ export function analyzeFlowChannels(flowChannels, channelDataMap, sampleInterval
     const flowRatio = ratioToM3PerHour(srcUnit) / ratioToM3PerHour(targetFlowUnit);
     const series = channelDataMap.get(chId) || [];
 
-    let sumSrc = 0;
+    let sumSrcSec = 0;
+    let validSec = 0;
     let count = 0;
     let maxVal = -Infinity;
     let minVal = Infinity;
+    const nextDtSec = createDeltaTracker(sampleIntervalSec);
 
     for (let i = 0; i < series.length; i++) {
       const r = series[i];
       if (!r || r.value == null || !Number.isFinite(r.value)) continue;
       const v = r.value < 0 ? 0 : r.value;
-      sumSrc += v;
+      const dtSec = nextDtSec(r.timestampMs);
+      sumSrcSec += v * dtSec;
+      validSec += dtSec;
       count++;
       if (v > maxVal) maxVal = v;
       if (v < minVal) minVal = v;
@@ -886,10 +1000,10 @@ export function analyzeFlowChannels(flowChannels, channelDataMap, sampleInterval
       }
     }
 
-    const chHours = (count * sampleIntervalSec) / 3600;
+    const chHours = validSec / 3600;
     if (chHours > maxValidHours) maxValidHours = chHours;
 
-    const chAirM3 = sumSrc * srateHour * ratioToM3PerHour(srcUnit);
+    const chAirM3 = (sumSrcSec / 3600) * ratioToM3PerHour(srcUnit);
     const chAirVol = targetVolumeRatioToM3 > 0 ? chAirM3 / targetVolumeRatioToM3 : chAirM3;
     const chYearRatio = chHours > 0 ? workHourPerYear / chHours : 0;
     const chCost = chAirM3 * airUnitCost;
@@ -901,7 +1015,7 @@ export function analyzeFlowChannels(flowChannels, channelDataMap, sampleInterval
       flowUnit: targetFlowUnit,
       consumptionUnit,
       validHours: chHours,
-      averageFlow: count > 0 ? (sumSrc / count) * flowRatio : 0,
+      averageFlow: validSec > 0 ? (sumSrcSec / validSec) * flowRatio : 0,
       maxFlow: count > 0 ? maxVal * flowRatio : 0,
       minFlow: count > 0 ? minVal * flowRatio : 0,
       totalAirDelivery: chAirVol,
@@ -1025,7 +1139,9 @@ export function createStreamingAnalyzer(config = {}) {
   const sysFlowCh = systemFlowChannelId != null ? channelById.get(systemFlowChannelId) : null;
   const sysFlowSrcUnit = sysFlowCh ? (sysFlowCh.unit_in_ascii || targetFlowUnit) : targetFlowUnit;
   const sysFlowRatio = ratioToM3PerHour(sysFlowSrcUnit) / ratioToM3PerHour(targetFlowUnit);
-  let sysFlowSum = 0;
+  const nextSysFlowDtSec = createDeltaTracker(sampleIntervalSec);
+  let sysFlowSumSec = 0;
+  let sysFlowValidSec = 0;
   let sysFlowCount = 0;
   let sysFlowMax = -Infinity;
   let sysFlowMin = Infinity;
@@ -1048,7 +1164,9 @@ export function createStreamingAnalyzer(config = {}) {
       chId: ch.channel_id,
       srcUnit,
       flowRatio: ratioToM3PerHour(srcUnit) / ratioToM3PerHour(targetFlowUnit),
-      sumSrc: 0,
+      nextDtSec: createDeltaTracker(sampleIntervalSec),
+      sumSrcSec: 0,
+      validSec: 0,
       count: 0,
       maxVal: -Infinity,
       minVal: Infinity,
@@ -1103,7 +1221,7 @@ export function createStreamingAnalyzer(config = {}) {
 
           if (item.acc.hasAssignedFlow) {
             const fVal = vals[item.flowId];
-            const assignedFlow = item.acc.feedAssignedFlowSample(fVal);
+            const assignedFlow = item.acc.feedAssignedFlowSample(fVal, ts);
             if (assignedFlow != null) {
               sumCompFlowAtRow += assignedFlow;
               anyCompValidAtRow = true;
@@ -1124,7 +1242,9 @@ export function createStreamingAnalyzer(config = {}) {
         const sv = vals[systemFlowChannelId];
         if (sv != null && Number.isFinite(sv)) {
           const clamped = sv < 0 ? 0 : sv;
-          sysFlowSum += clamped;
+          const dtSec = nextSysFlowDtSec(ts);
+          sysFlowSumSec += clamped * dtSec;
+          sysFlowValidSec += dtSec;
           sysFlowCount++;
           if (clamped > sysFlowMax) sysFlowMax = clamped;
           if (clamped < sysFlowMin) sysFlowMin = clamped;
@@ -1140,7 +1260,9 @@ export function createStreamingAnalyzer(config = {}) {
           const fv = vals[fa.chId];
           if (fv != null && Number.isFinite(fv)) {
             const clamped = fv < 0 ? 0 : fv;
-            fa.sumSrc += clamped;
+            const dtSec = fa.nextDtSec(ts);
+            fa.sumSrcSec += clamped * dtSec;
+            fa.validSec += dtSec;
             fa.count++;
             if (clamped > fa.maxVal) fa.maxVal = clamped;
             if (clamped < fa.minVal) fa.minVal = clamped;
@@ -1205,9 +1327,9 @@ export function createStreamingAnalyzer(config = {}) {
     if (mode === 'flow') {
       let maxValidHours = 0;
       const perChannel = flowChAccs.map((fa) => {
-        const chHours = (fa.count * sampleIntervalSec) / 3600;
+        const chHours = fa.validSec / 3600;
         if (chHours > maxValidHours) maxValidHours = chHours;
-        const chAirM3 = fa.sumSrc * srateHour * ratioToM3PerHour(fa.srcUnit);
+        const chAirM3 = (fa.sumSrcSec / 3600) * ratioToM3PerHour(fa.srcUnit);
         const chAirVol = targetVolumeRatioToM3 > 0 ? chAirM3 / targetVolumeRatioToM3 : chAirM3;
         const chYearRatio = chHours > 0 ? workHourPerYear / chHours : 0;
         const chCost = chAirM3 * airUnitCost;
@@ -1219,7 +1341,7 @@ export function createStreamingAnalyzer(config = {}) {
           flowUnit: targetFlowUnit,
           consumptionUnit,
           validHours: chHours,
-          averageFlow: fa.count > 0 ? (fa.sumSrc / fa.count) * fa.flowRatio : 0,
+          averageFlow: fa.validSec > 0 ? (fa.sumSrcSec / fa.validSec) * fa.flowRatio : 0,
           maxFlow: fa.count > 0 ? fa.maxVal * fa.flowRatio : 0,
           minFlow: fa.count > 0 ? fa.minVal * fa.flowRatio : 0,
           totalAirDelivery: chAirVol,
@@ -1297,9 +1419,9 @@ export function createStreamingAnalyzer(config = {}) {
     let systemFlow = null;
     let systemComparison = null;
     if (mode === 'system' && systemFlowChannelId != null) {
-      const hours = (sysFlowCount * sampleIntervalSec) / 3600;
+      const hours = sysFlowValidSec / 3600;
       if (sysFlowCount > 0 && hours > 0) {
-        const totalAirM3 = sysFlowSum * srateHour * ratioToM3PerHour(sysFlowSrcUnit);
+        const totalAirM3 = (sysFlowSumSec / 3600) * ratioToM3PerHour(sysFlowSrcUnit);
         const totalAirVol = targetVolumeRatioToM3 > 0 ? totalAirM3 / targetVolumeRatioToM3 : totalAirM3;
         const yearRatio = workHourPerYear / hours;
         const totalAirOneYear = totalAirVol * yearRatio;
@@ -1315,7 +1437,7 @@ export function createStreamingAnalyzer(config = {}) {
         const totalCost = totalAirM3 * airUnitCost;
 
         systemFlow = {
-          averageFlow: (sysFlowSum / sysFlowCount) * sysFlowRatio,
+          averageFlow: (sysFlowSumSec / sysFlowValidSec) * sysFlowRatio,
           maxFlow: (sysFlowMax === -Infinity ? 0 : sysFlowMax) * sysFlowRatio,
           minFlow: (sysFlowMin === Infinity ? 0 : sysFlowMin) * sysFlowRatio,
           totalAirDelivery: totalAirVol,
@@ -1358,9 +1480,341 @@ export function createStreamingAnalyzer(config = {}) {
     };
   }
 
+  function getRawSnapshot() {
+    const targetToM3H = ratioToM3PerHour(targetFlowUnit) || 1;
+    const envStats = {
+      pressure: finalizeTracker(pressureTracker),
+      dewpoint: finalizeTracker(dewpointTracker),
+    };
+    return {
+      mode,
+      totalConfiguredCompressors: compressors.length,
+      systemFlowChannelId,
+      compRaw: compAccs.map((item) => item.acc.getRawSummary()),
+      compSimultaneousMaxM3H: compSimultaneousMax === -Infinity ? null : compSimultaneousMax * targetToM3H,
+      compSimultaneousMinM3H: compSimultaneousMin === Infinity ? null : compSimultaneousMin * targetToM3H,
+      sysFlowRaw: mode === 'system' && systemFlowChannelId != null
+        ? {
+          srcUnit: sysFlowSrcUnit,
+          sumSec: sysFlowSumSec,
+          validSec: sysFlowValidSec,
+          count: sysFlowCount,
+          maxVal: sysFlowMax === -Infinity ? 0 : sysFlowMax,
+          minVal: sysFlowMin === Infinity ? 0 : sysFlowMin,
+        }
+        : null,
+      flowRaw: flowChAccs.map((fa) => ({
+        chId: fa.chId,
+        name: fa.ch.full_channel_name || fa.ch.logic_channel_description || fa.ch.sensor_description || `Channel ${fa.chId}`,
+        srcUnit: fa.srcUnit,
+        sumSec: fa.sumSrcSec,
+        validSec: fa.validSec,
+        count: fa.count,
+        maxVal: fa.maxVal === -Infinity ? 0 : fa.maxVal,
+        minVal: fa.minVal === Infinity ? 0 : fa.minVal,
+      })),
+      flowSimultaneousMaxM3H: flowSimultaneousMax === -Infinity ? 0 : flowSimultaneousMax * targetToM3H,
+      flowSimultaneousMinM3H: flowSimultaneousMin === Infinity ? 0 : flowSimultaneousMin * targetToM3H,
+      envStats,
+    };
+  }
+
   return {
     feedRows,
     finalize,
+    getRawSnapshot,
+  };
+}
+
+/**
+ * Stage-2 instant (< 1 ms) recomputation from a cached Stage-1 raw scan snapshot.
+ * Allows changing Currency, Energy Cost / Dual-Tariff rates, Cost per m³, CO₂/kWh,
+ * Working Hours/Year, Display Flow Unit, or Leakage Baseline without re-scanning raw pages.
+ */
+export function recomputeReportFromSnapshot(snapshot, params = {}) {
+  if (!snapshot) return null;
+
+  const {
+    energyCostPerKwh = DEFAULTS.ENERGY_COST_PER_KWH,
+    tariff = null,
+    airUnitCost = 0,
+    co2EmissionPerKWh = DEFAULTS.CO2_EMISSION_PER_KWH,
+    workHourPerYear = WORKING_HOUR_PER_YEAR,
+    targetFlowUnit = 'm\u00B3/h',
+    leakThreshold = 0,
+  } = params;
+
+  const consumptionUnit = getConsumptionUnit(targetFlowUnit);
+  const targetVolumeRatioToM3 = ratioToM3BasedOnFlowUnit(targetFlowUnit);
+  const targetM3H = ratioToM3PerHour(targetFlowUnit) || 1;
+  const envStats = snapshot.envStats || {
+    pressure: { available: false, unitMismatch: false, unit: '', min: 0, max: 0, avg: 0 },
+    dewpoint: { available: false, unitMismatch: false, unit: '', min: 0, max: 0, avg: 0 },
+  };
+
+  const rateForHour = (h) => {
+    if (tariff && tariff.dualTariff) {
+      const s1 = Number(tariff.tariff1StartHour);
+      const e1 = Number(tariff.tariff1EndHour);
+      const s2 = Number(tariff.tariff2StartHour);
+      const e2 = Number(tariff.tariff2EndHour);
+      if (isHourInWindow(h, s1, e1)) return Number(tariff.tariff1Cost) || 0;
+      if (isHourInWindow(h, s2, e2)) return Number(tariff.tariff2Cost) || 0;
+      return Number(tariff.tariff1Cost) || 0;
+    }
+    return energyCostPerKwh;
+  };
+
+  if (snapshot.mode === 'flow') {
+    let maxValidHours = 0;
+    const perChannel = (snapshot.flowRaw || []).map((fa) => {
+      const flowRatio = ratioToM3PerHour(fa.srcUnit) / targetM3H;
+      const chHours = fa.validSec / 3600;
+      if (chHours > maxValidHours) maxValidHours = chHours;
+      const chAirM3 = (fa.sumSec / 3600) * ratioToM3PerHour(fa.srcUnit);
+      const chAirVol = targetVolumeRatioToM3 > 0 ? chAirM3 / targetVolumeRatioToM3 : chAirM3;
+      const chYearRatio = chHours > 0 ? workHourPerYear / chHours : 0;
+      const chCost = chAirM3 * airUnitCost;
+
+      return {
+        channelId: fa.chId,
+        name: fa.name,
+        sourceUnit: fa.srcUnit,
+        flowUnit: targetFlowUnit,
+        consumptionUnit,
+        validHours: chHours,
+        averageFlow: fa.validSec > 0 ? (fa.sumSec / fa.validSec) * flowRatio : 0,
+        maxFlow: fa.count > 0 ? fa.maxVal * flowRatio : 0,
+        minFlow: fa.count > 0 ? fa.minVal * flowRatio : 0,
+        totalAirDelivery: chAirVol,
+        totalAirDeliveryM3: chAirM3,
+        totalAirDeliveryOneYear: chAirVol * chYearRatio,
+        totalCost: chCost,
+        totalCostOneYear: chCost * chYearRatio,
+      };
+    });
+
+    const totalAirDelivery = perChannel.reduce((s, c) => s + c.totalAirDelivery, 0);
+    const totalAirDeliveryM3 = perChannel.reduce((s, c) => s + c.totalAirDeliveryM3, 0);
+    const averageFlow = perChannel.reduce((s, c) => s + c.averageFlow, 0);
+    const yearRatio = maxValidHours > 0 ? workHourPerYear / maxValidHours : 0;
+    const totalAirDeliveryOneYear = totalAirDelivery * yearRatio;
+    const totalCost = totalAirDeliveryM3 * airUnitCost;
+    const totalCostOneYear = totalCost * yearRatio;
+
+    const hasLeakBaseline = leakThreshold > 0;
+    const totalLeakage = hasLeakBaseline && maxValidHours > 0
+      ? leakThreshold * maxValidHours * flowUnitRatioToOneHour(targetFlowUnit)
+      : 0;
+    const totalLeakageM3 = totalLeakage * targetVolumeRatioToM3;
+    const totalLeakageOneYear = totalLeakage * yearRatio;
+    const leakageRate = hasLeakBaseline && totalAirDelivery > 0
+      ? Math.min(1, totalLeakage / totalAirDelivery)
+      : 0;
+    const leakageCost = hasLeakBaseline ? totalLeakageM3 * airUnitCost : 0;
+    const leakageCostOneYear = leakageCost * yearRatio;
+
+    return {
+      mode: 'flow',
+      compressors: [],
+      system: null,
+      systemFlow: null,
+      systemComparison: null,
+      envStats,
+      flowReport: {
+        flowUnit: targetFlowUnit,
+        consumptionUnit,
+        validHours: maxValidHours,
+        averageFlow,
+        maxFlow: (snapshot.flowSimultaneousMaxM3H || 0) / targetM3H,
+        minFlow: (snapshot.flowSimultaneousMinM3H || 0) / targetM3H,
+        totalAirDelivery,
+        totalAirDeliveryM3,
+        totalAirDeliveryOneYear,
+        costPerM3: airUnitCost,
+        totalCost,
+        totalCostOneYear,
+        hasLeakBaseline,
+        averageLeakage: hasLeakBaseline ? leakThreshold : 0,
+        totalLeakage,
+        totalLeakageOneYear,
+        leakageRate,
+        leakageCost,
+        leakageCostOneYear,
+        channels: perChannel,
+      },
+    };
+  }
+
+  // Reconstruct finalized Compressor instances from raw summaries
+  const analyzedCompressors = (snapshot.compRaw || []).map((raw) => {
+    const comp = Compressor.fromJSON(raw.compressorJson || {});
+    comp.resetStatisticsValues();
+    comp.CO2EmmisionPerKWh = co2EmissionPerKWh;
+
+    if (raw.numValidElectrical === 0 && raw.numValidAssignedFlow === 0) {
+      return comp;
+    }
+
+    const totalSeconds = raw.fullLoadSeconds + raw.unLoadSeconds + raw.noLoadSeconds;
+    const totalHours = totalSeconds / 3600;
+
+    comp.FullLoadHours = raw.fullLoadSeconds / 3600;
+    comp.UnLoadHours = raw.unLoadSeconds / 3600;
+    comp.NoLoadHours = raw.noLoadSeconds / 3600;
+    comp.TotalHours = totalHours;
+
+    comp.FullLoadPercentageMeasurementInterval = raw.validSeconds > 0 ? raw.fullLoadSeconds / raw.validSeconds : 0;
+    comp.UnLoadPercentageMeasurementInterval = raw.validSeconds > 0 ? raw.unLoadSeconds / raw.validSeconds : 0;
+    comp.NoLoadPercentageMeasurementInterval = raw.validSeconds > 0 ? raw.noLoadSeconds / raw.validSeconds : 0;
+
+    comp.FullLoadEnergyConsumption = raw.fullLoadEnergyKwh;
+    comp.UnLoadEnergyConsumption = raw.unLoadEnergyKwh;
+    comp.NoLoadEnergyConsumption = raw.noLoadEnergyKwh;
+    comp.TotalEnergyConsumption = raw.fullLoadEnergyKwh + raw.unLoadEnergyKwh + raw.noLoadEnergyKwh;
+
+    let fullLoadCost = 0;
+    let unLoadCost = 0;
+    let noLoadCost = 0;
+    for (let h = 0; h < 24; h++) {
+      const r = rateForHour(h);
+      fullLoadCost += (raw.hourlyFullEnergyKwh[h] || 0) * r;
+      unLoadCost += (raw.hourlyUnLoadEnergyKwh[h] || 0) * r;
+      noLoadCost += (raw.hourlyNoLoadEnergyKwh[h] || 0) * r;
+    }
+    comp.FullLoadEnergyCost = fullLoadCost;
+    comp.UnLoadEnergyCost = unLoadCost;
+    comp.NoLoadEnergyCost = noLoadCost;
+    comp.TotalCost = fullLoadCost + unLoadCost + noLoadCost;
+
+    comp.NumOfLoadChanges = raw.numLoadChanges;
+    comp.NumOfLoad_UnloadChanges = raw.numLoadUnloadCycles;
+    comp.NumStarts = raw.numStarts;
+    comp.CO2Emmision = comp.TotalEnergyConsumption * co2EmissionPerKWh;
+    comp.ReportFlowUnit = targetFlowUnit;
+    comp.SpecificPowerUnit = `kWh/${consumptionUnit}`;
+
+    if (raw.hasAssignedFlow && raw.numValidAssignedFlow > 0 && raw.validAssignedFlowSeconds > 0) {
+      const flowRatio = ratioToM3PerHour(raw.assignedFlowSrcUnit) / targetM3H;
+      comp.AverageFlow = (raw.sumAssignedFlowSec / raw.validAssignedFlowSeconds) * flowRatio;
+      comp.MaxFlow = raw.maxAssignedFlow * flowRatio;
+      comp.MinFlow = raw.minAssignedFlow * flowRatio;
+      const totalM3 = (raw.sumAssignedFlowSec / 3600) * ratioToM3PerHour(raw.assignedFlowSrcUnit);
+      comp.TotalAirDeliveryM3 = totalM3;
+      comp.TotalAirDeliveryAmount = targetVolumeRatioToM3 > 0 ? totalM3 / targetVolumeRatioToM3 : totalM3;
+    } else if (raw.numValidElectrical > 0 && raw.validSeconds > 0) {
+      const flowRatio = ratioToM3PerHour(raw.calcFlowSrcUnit) / targetM3H;
+      comp.AverageFlow = (raw.sumCalcFlowSec / raw.validSeconds) * flowRatio;
+      comp.MaxFlow = raw.maxCalcFlow * flowRatio;
+      comp.MinFlow = raw.minCalcFlow * flowRatio;
+      const totalM3 = (raw.sumCalcFlowSec / 3600) * ratioToM3PerHour(raw.calcFlowSrcUnit);
+      comp.TotalAirDeliveryM3 = totalM3;
+      comp.TotalAirDeliveryAmount = targetVolumeRatioToM3 > 0 ? totalM3 / targetVolumeRatioToM3 : totalM3;
+    }
+
+    const effectiveSeconds = raw.validSeconds > 0 ? raw.validSeconds : raw.validAssignedFlowSeconds;
+    const yearRatio = effectiveSeconds > 0 ? (workHourPerYear * 3600) / effectiveSeconds : 0;
+    comp.yearRatio = yearRatio;
+
+    comp.FullLoadHoursOneYear = comp.FullLoadHours * yearRatio;
+    comp.UnLoadHoursOneYear = comp.UnLoadHours * yearRatio;
+    comp.NoLoadHoursOneYear = comp.NoLoadHours * yearRatio;
+    comp.FullLoadEnergyConsumptionOneYear = comp.FullLoadEnergyConsumption * yearRatio;
+    comp.UnLoadEnergyConsumptionOneYear = comp.UnLoadEnergyConsumption * yearRatio;
+    comp.NoLoadEnergyConsumptionOneYear = comp.NoLoadEnergyConsumption * yearRatio;
+    comp.TotalEnergyConsumptionOneYear = comp.TotalEnergyConsumption * yearRatio;
+    comp.TotalCostOneYear = comp.TotalCost * yearRatio;
+    comp.FullLoadEnergyCostOneYear = comp.FullLoadEnergyCost * yearRatio;
+    comp.UnLoadEnergyCostOneYear = comp.UnLoadEnergyCost * yearRatio;
+    comp.NoLoadEnergyCostOneYear = comp.NoLoadEnergyCost * yearRatio;
+    comp.NumOfLoadChangesOneYear = raw.numLoadChanges * yearRatio;
+    comp.NumOfLoad_UnloadChangesOneYear = raw.numLoadUnloadCycles * yearRatio;
+    comp.NumStartsOneYear = raw.numStarts * yearRatio;
+    comp.CO2EmmisionOneYear = comp.CO2Emmision * yearRatio;
+    comp.TotalAirDeliveryAmountOneYear = comp.TotalAirDeliveryAmount * yearRatio;
+
+    if (comp.TotalAirDeliveryAmount > 0) {
+      comp.SpecificPower = comp.TotalEnergyConsumption / comp.TotalAirDeliveryAmount;
+      comp.AirUnitCost = comp.TotalCost / comp.TotalAirDeliveryAmount;
+    } else {
+      comp.SpecificPower = 0;
+      comp.AirUnitCost = 0;
+    }
+    return comp;
+  });
+
+  const system = computeSystemTotals(analyzedCompressors, {
+    leakThreshold,
+    flowUnit: targetFlowUnit,
+    workHourPerYear,
+    totalConfiguredCompressors: snapshot.totalConfiguredCompressors ?? analyzedCompressors.length,
+    simultaneousMaxFlow: snapshot.compSimultaneousMaxM3H != null ? snapshot.compSimultaneousMaxM3H / targetM3H : undefined,
+    simultaneousMinFlow: snapshot.compSimultaneousMinM3H != null ? snapshot.compSimultaneousMinM3H / targetM3H : undefined,
+  });
+
+  let systemFlow = null;
+  let systemComparison = null;
+  if (snapshot.mode === 'system' && snapshot.sysFlowRaw) {
+    const sf = snapshot.sysFlowRaw;
+    const hours = sf.validSec / 3600;
+    if (sf.count > 0 && hours > 0) {
+      const sysFlowRatio = ratioToM3PerHour(sf.srcUnit) / targetM3H;
+      const totalAirM3 = (sf.sumSec / 3600) * ratioToM3PerHour(sf.srcUnit);
+      const totalAirVol = targetVolumeRatioToM3 > 0 ? totalAirM3 / targetVolumeRatioToM3 : totalAirM3;
+      const yearRatio = workHourPerYear / hours;
+      const totalAirOneYear = totalAirVol * yearRatio;
+      const hasLeakBaseline = leakThreshold > 0;
+      const totalLeakage = hasLeakBaseline
+        ? leakThreshold * hours * flowUnitRatioToOneHour(targetFlowUnit)
+        : 0;
+      const totalLeakageM3 = totalLeakage * targetVolumeRatioToM3;
+      const totalLeakageOneYear = totalLeakage * yearRatio;
+      const leakageRate = hasLeakBaseline && totalAirVol > 0
+        ? Math.min(1, totalLeakage / totalAirVol)
+        : 0;
+      const totalCost = totalAirM3 * airUnitCost;
+
+      systemFlow = {
+        averageFlow: (sf.sumSec / sf.validSec) * sysFlowRatio,
+        maxFlow: sf.maxVal * sysFlowRatio,
+        minFlow: sf.minVal * sysFlowRatio,
+        totalAirDelivery: totalAirVol,
+        totalAirDeliveryM3: totalAirM3,
+        totalAirDeliveryOneYear: totalAirOneYear,
+        hasLeakBaseline,
+        averageLeakage: hasLeakBaseline ? leakThreshold : 0,
+        totalLeakage,
+        totalLeakageOneYear,
+        leakageRate,
+        leakageCost: hasLeakBaseline ? totalLeakageM3 * airUnitCost : 0,
+        leakageCostOneYear: hasLeakBaseline ? totalLeakageM3 * airUnitCost * yearRatio : 0,
+        totalCost,
+        totalCostOneYear: totalCost * yearRatio,
+        costPerM3: airUnitCost,
+        validHours: hours,
+        flowUnit: targetFlowUnit,
+        consumptionUnit,
+      };
+    } else {
+      systemFlow = analyzeSystemFlowChannel([], 1, {
+        leakThreshold,
+        flowUnit: sf.srcUnit,
+        targetFlowUnit,
+        airUnitCost,
+        workHourPerYear,
+      });
+    }
+    systemComparison = buildSystemComparison(system, systemFlow);
+  }
+
+  return {
+    mode: snapshot.mode,
+    compressors: analyzedCompressors,
+    system,
+    systemFlow,
+    systemComparison,
+    flowReport: null,
+    envStats,
   };
 }
 

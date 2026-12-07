@@ -52,7 +52,6 @@ export const DEFAULT_GLOBAL_SETTINGS = {
 const listeners = new Set();
 let memoryCache = null;
 let globalCache = null;
-let pendingGraphicAction = null;
 
 function readGlobalStorage() {
   if (globalCache) return globalCache;
@@ -164,6 +163,7 @@ export function serializeCompressor(comp) {
     NoLoadAirDelivery: comp.NoLoadAirDelivery,
     AirDeliveryUnit: comp.AirDeliveryUnit,
     SupplyVoltage: comp.SupplyVoltage,
+    UseCustomVoltage: Boolean(comp.UseCustomVoltage),
     CO2EmmisionPerKWh: comp.CO2EmmisionPerKWh,
 
     VFMotorPower: comp.VFMotorPower,
@@ -196,7 +196,7 @@ export function deserializeCompressor(raw) {
     'FullLoadCosP', 'UnLoadCosP', 'NoLoadCosP',
     'FullLoadCurrentThreshold', 'UnLoadCurrentThreshold', 'NoLoadCurrentThreshold',
     'FullLoadAirDelivery', 'UnLoadAirDelivery', 'NoLoadAirDelivery',
-    'AirDeliveryUnit', 'SupplyVoltage', 'CO2EmmisionPerKWh',
+    'AirDeliveryUnit', 'SupplyVoltage', 'UseCustomVoltage', 'CO2EmmisionPerKWh',
     'VFMotorPower', 'VFSystemPressure',
     'VFPowerMin', 'VFPowerP2', 'VFPowerP3', 'VFPowerMax',
     'VFAirDeliveryMin', 'VFAirDeliveryP2', 'VFAirDeliveryP3', 'VFAirDeliveryMax',
@@ -344,16 +344,6 @@ export function subscribe(listener) {
   return () => listeners.delete(listener);
 }
 
-export function setPendingGraphicAction(action) {
-  pendingGraphicAction = action || null;
-}
-
-export function consumePendingGraphicAction() {
-  const action = pendingGraphicAction;
-  pendingGraphicAction = null;
-  return action;
-}
-
 export function exportAnalysisJson(fileKey) {
   const key = normalizeFileKey(fileKey);
   const all = readStorage();
@@ -383,7 +373,6 @@ export function importAnalysisJson(fileKey, jsonStr) {
 export function _resetStoreForTests() {
   memoryCache = null;
   globalCache = null;
-  pendingGraphicAction = null;
   listeners.clear();
 }
 
@@ -397,8 +386,6 @@ const AnalysisStore = {
   setLeakThreshold,
   clearAnalysisState,
   subscribe,
-  setPendingGraphicAction,
-  consumePendingGraphicAction,
   exportAnalysisJson,
   importAnalysisJson,
   serializeCompressor,

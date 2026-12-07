@@ -553,7 +553,7 @@ export default function ThresholdPickerDialog({
                 {intl.get('COMP_UNLOAD') || 'Unload'}: <strong>{statePreview.unloadPct}%</strong>
               </span>
               <span className="threshold-badge stop">
-                {intl.get('COMP_NO_LOAD') || 'No Load'}: <strong>{statePreview.stopPct}%</strong>
+                {intl.get('COMP_NO_LOAD') || 'Stopped'}: <strong>{statePreview.stopPct}%</strong>
               </span>
             </div>
           )}

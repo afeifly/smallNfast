@@ -521,11 +521,6 @@ export async function exportReportToPdf(element, filenamePrefix = 'S4A_Analysis_
   const geom = getPageGeometry(orientation);
   const isTauri = Boolean(TauriSutoAPI.isAvailable && TauriSutoAPI.isAvailable());
 
-  if (!isTauri) {
-    window.print();
-    return { saved: true, method: 'browser-print' };
-  }
-
   if (!element) {
     throw new Error('Report container not found for PDF export.');
   }
@@ -533,7 +528,12 @@ export async function exportReportToPdf(element, filenamePrefix = 'S4A_Analysis_
   const childSections = Array.from(element.children).filter((child) => {
     if (
       child.classList &&
-      (child.classList.contains('print-only') || child.classList.contains('trend-graph-preview-card'))
+      (
+        child.classList.contains('print-only') ||
+        child.classList.contains('no-print') ||
+        child.classList.contains('trend-graph-preview-card') ||
+        child.classList.contains('atc-card')
+      )
     ) {
       return false;
     }
@@ -684,6 +684,23 @@ export async function exportReportToPdf(element, filenamePrefix = 'S4A_Analysis_
   const pad = (n) => String(n).padStart(2, '0');
   const filename = `${filenamePrefix}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.pdf`;
 
-  const savedPath = await TauriSutoAPI.saveBinaryFile(filename, pdfBytes);
-  return { saved: Boolean(savedPath), path: savedPath, method: 'tauri-pdf' };
+  if (isTauri) {
+    const savedPath = await TauriSutoAPI.saveBinaryFile(filename, pdfBytes);
+    return { saved: Boolean(savedPath), path: savedPath, method: 'tauri-pdf' };
+  }
+
+  // Browser Web Mode: download the identical multi-page A4 PDF directly as a Blob
+  const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  return { saved: true, path: filename, method: 'web-pdf-download' };
 }

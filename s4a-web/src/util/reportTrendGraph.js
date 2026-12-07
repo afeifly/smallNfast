@@ -26,15 +26,15 @@ function downsample(pts, maxPts = MAX_POINTS) {
 }
 
 /**
- * Normalize a timestamp returned by getMeasurementData:
- * CsdAPI / CsvAPI / StdbAPI add +8h (TZ_SHIFT_MS) for the legacy chart layer,
- * whereas live/mock sources may already be in local ms. Pick whichever aligns
- * closer to the queried [startMs, stopMs] midpoint.
+ * Unshift a timestamp returned by getMeasurementData:
+ * CsdAPI / CsvAPI / StdbAPI / MockAPI all follow the legacy chart wire contract
+ * (+8h on request, +8h on realStartTime / times response; see DataUtil.js).
+ * Subtracting TZ_SHIFT_MS unconditionally cancels the wire offset for every
+ * recording duration (including >8h multi-day files) and every timezone.
  */
-function normalizeApiTimestamp(rawTs, midMs) {
+function unshiftApiTimestamp(rawTs) {
   if (!Number.isFinite(rawTs)) return NaN;
-  const shifted = rawTs - TZ_SHIFT_MS;
-  return Math.abs(shifted - midMs) < Math.abs(rawTs - midMs) ? shifted : rawTs;
+  return rawTs - TZ_SHIFT_MS;
 }
 
 async function fetchSeriesViaMeasurementData(channelId, startMs, stopMs) {
@@ -72,14 +72,12 @@ async function fetchSeriesViaMeasurementData(channelId, startMs, stopMs) {
   const starts = entry?.realStartTime || [];
   const intervals = entry?.pointInterval || [];
   const timesList = entry?.times || [];
-  const midMs = (startMs + stopMs) / 2;
-
   const pts = [];
   for (let s = 0; s < segments.length; s++) {
     const vals = segments[s] || [];
     const times = timesList[s];
     const hasStart = starts[s] != null && Number.isFinite(Number(starts[s]));
-    const segStart = hasStart ? normalizeApiTimestamp(Number(starts[s]), midMs) : startMs;
+    const segStart = hasStart ? unshiftApiTimestamp(Number(starts[s])) : startMs;
     const rawInterval = Number(intervals[s]);
     const segStep = (Number.isFinite(rawInterval) && rawInterval > 0)
       ? rawInterval
@@ -89,7 +87,7 @@ async function fetchSeriesViaMeasurementData(channelId, startMs, stopMs) {
       const v = vals[i];
       if (v == null || !Number.isFinite(v) || v <= -9990) continue;
       const t = (times && times[i] != null && Number.isFinite(Number(times[i])))
-        ? normalizeApiTimestamp(Number(times[i]), midMs)
+        ? unshiftApiTimestamp(Number(times[i]))
         : (segStart + i * segStep);
       if (!Number.isFinite(t)) continue;
       pts.push({ t, v });

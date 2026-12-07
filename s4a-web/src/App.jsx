@@ -724,13 +724,6 @@ function App() {
     }
   }, [activeTab]);
 
-  // Allow CompressorAnalyze ("Calibrate in Graphic View") to jump straight to GraphicView
-  React.useEffect(() => {
-    const onOpenGraphicAnalyze = () => setActiveTab('graphic');
-    window.addEventListener('s4a:openGraphicAnalyze', onOpenGraphicAnalyze);
-    return () => window.removeEventListener('s4a:openGraphicAnalyze', onOpenGraphicAnalyze);
-  }, []);
-
   // Desktop app: intercept the window close while recording, ask first.
   React.useEffect(() => {
     if (!recState.recording || !TauriSutoAPI.isAvailable()) return undefined;

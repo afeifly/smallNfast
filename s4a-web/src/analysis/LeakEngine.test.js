@@ -188,5 +188,54 @@ describe('CompressorEngine helpers', () => {
     expect(comps[0].hasPowerChannel).toBe(true);
     expect(comps[0].getInputChannelId()).toBe('p');
     expect(comps[0].FullLoadCurrentThreshold).toBeCloseTo(18, 1);
+    // CAA parity: default FullLoadAirDelivery must be 0 until configured
+    expect(comps[0].FullLoadAirDelivery).toBe(0);
+  });
+
+  it('pairs 0x3510 Power Meter prioritizing ACTIVE_POWER_CHANNEL_ID (5) and handles slave_address', () => {
+    // 0x8000 + 0x3510 + slave_address (2) = 0xB512
+    const base = { sub_device_id: 0x8000 + 0x3510 + 2, slave_address: 2, new_device_id: 10, sensor_id: 1, file_index: 0 };
+    const chs = [
+      { ...base, channel_id: 0, header_channel_id: 1, unit_in_ascii: 'A', logic_channel_description: 'Current', min: 0, max: 50 },
+      { ...base, channel_id: 1, header_channel_id: 2, unit_in_ascii: 'kW', logic_channel_description: 'Phase L1 Power', min: 0, max: 10 },
+      { ...base, channel_id: 2, header_channel_id: 5, unit_in_ascii: 'kW', logic_channel_description: 'Active Power', min: 0, max: 30 },
+    ];
+    const comps = discoverCompressorsFromChannels(chs, []);
+    expect(comps).toHaveLength(1);
+    expect(comps[0].getInputChannelId()).toBe(2);
+    expect(comps[0].hasPowerChannel).toBe(true);
+  });
+
+  it('does not report misleading -100% delta in buildSystemComparison when compressor FAD is unconfigured (0)', () => {
+    const sys = { totalAirDelivery: 0, totalEnergyConsumption: 45, totalCost: 4.5, averageFlow: 0, maxFlow: 0,
+      totalAirDeliveryOneYear: 0, costPerVolumeUnit: 0, flowUnit: 'm\u00B3/h', consumptionUnit: 'm\u00B3' };
+    const flow = { totalAirDelivery: 100, averageFlow: 100, maxFlow: 120, minFlow: 10, totalAirDeliveryOneYear: 876000,
+      hasLeakBaseline: false, totalLeakage: 0, totalLeakageOneYear: 0, costPerM3: 0.05 };
+    const cmp = buildSystemComparison(sys, flow);
+    expect(cmp.airDeliveryDeltaPct).toBeNull();
+  });
+
+  it('clamps power-loss gaps and integrates variable/stitched intervals accurately', () => {
+    // 10 samples at 1s, then a 2-hour power-loss gap, then 10 samples at 1s → total valid time = 20s (NOT 7220s)
+    const gapped = [];
+    for (let i = 0; i < 10; i++) gapped.push({ timestampMs: i * 1000, value: 36 }); // 36 kW
+    for (let i = 0; i < 10; i++) gapped.push({ timestampMs: 7200000 + (10 + i) * 1000, value: 36 });
+
+    const c = powerComp('P1');
+    const r = analyzeSystem([c], new Map([['P1', gapped]]), 1, { flowUnit: 'm\u00B3/h' });
+    // 20 seconds at 36 kW = 0.2 kWh
+    expect(r.compressors[0].TotalHours).toBeCloseTo(20 / 3600, 6);
+    expect(r.compressors[0].TotalEnergyConsumption).toBeCloseTo(0.2, 5);
+
+    // Variable interval flow: 3 samples spaced by 1.5s each (<= 2*1s)
+    const varFlow = [
+      { timestampMs: 0, value: 360 },
+      { timestampMs: 1500, value: 360 },
+      { timestampMs: 3000, value: 360 },
+    ];
+    const fRes = analyzeSystemFlowChannel(varFlow, 1, { flowUnit: 'm\u00B3/h' });
+    // 1s (initial) + 1.5s + 1.5s = 4s at 360 m³/h = 0.4 m³
+    expect(fRes.validHours).toBeCloseTo(4 / 3600, 6);
+    expect(fRes.totalAirDelivery).toBeCloseTo(0.4, 6);
   });
 });

@@ -303,6 +303,196 @@
   font-size: 12px;
 }
 
+@keyframes analyzeFadeIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.atc-card {
+  animation: analyzeFadeIn 0.25s ease-out;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+.atc-expanded {
+  position: fixed;
+  inset: 12px;
+  z-index: 1300;
+  background: #fff;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+}
+
+.atc-toolbar,
+.atc-toolbar-left,
+.atc-toolbar-right,
+.atc-mode-pills,
+.atc-legend,
+.atc-legend-item {
+  display: flex;
+  align-items: center;
+}
+
+.atc-toolbar {
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.atc-toolbar-left,
+.atc-toolbar-right,
+.atc-mode-pills {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.atc-pill-btn,
+.atc-chip-btn,
+.atc-select {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #475569;
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.atc-pill-btn:hover,
+.atc-chip-btn:hover,
+.atc-select:hover {
+  transform: scale(1.05);
+}
+
+.atc-pill-btn.active,
+.atc-chip-btn.active {
+  background: #00ac86;
+  border-color: #00ac86;
+  color: #fff;
+}
+
+.atc-note-prompt {
+  margin: 8px;
+  padding: 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+
+.atc-plot-wrap {
+  position: relative;
+  min-height: 320px;
+}
+
+.atc-leak-handle:focus-visible {
+  outline: none;
+}
+
+.atc-leak-handle:focus-visible .atc-leak-handle-body {
+  stroke: #0f172a;
+  stroke-width: 2px;
+}
+
+.atc-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  background: rgba(248, 250, 252, 0.75);
+  color: #475569;
+}
+
+.atc-empty-msg {
+  min-height: 320px;
+  display: grid;
+  place-items: center;
+  color: #64748b;
+}
+
+.atc-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+  padding: 8px 10px;
+  color: #334155;
+  font-size: 11px;
+}
+
+.atc-tooltip-time,
+.atc-tooltip-row {
+  white-space: nowrap;
+}
+
+.atc-tooltip-time {
+  font-weight: 800;
+  margin-bottom: 4px;
+  color: #0f172a;
+}
+
+.atc-tooltip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.atc-tooltip-name,
+.atc-legend-item {
+  color: #334155;
+}
+
+.atc-legend {
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+}
+
+.atc-legend-item {
+  gap: 5px;
+  font-size: 11px;
+}
+
+.atc-color-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+.atc-color-picker:hover {
+  transform: scale(1.1);
+}
+
+.atc-color-picker:focus-visible {
+  outline: 2px solid #00ac86;
+  outline-offset: 2px;
+}
+
+.atc-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
 /* ThresholdPickerDialog */
 .threshold-picker-body {
   display: flex;
@@ -688,7 +878,8 @@
   /* Completely remove UI elements from print space to prevent empty page breaks */
   .app-header,
   .analyze-sidebar,
-  .export-pdf-btn {
+  .export-pdf-btn,
+  .no-print {
     display: none !important;
   }
 

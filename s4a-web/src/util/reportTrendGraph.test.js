@@ -180,4 +180,54 @@ describe('renderMainTrendGraphCanvas', () => {
     const curveStrokes = lastCtx._ops.filter((o) => o.op === 'stroke' && o.color === '#00ac86');
     expect(curveStrokes.length).toBeGreaterThan(0);
   });
+
+  it('unshifts UTC+8 timestamps cleanly on >8h (24h) recordings without +8h shift or folding', async () => {
+    const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const stopMs = startMs + 24 * 3600 * 1000;
+    const hourMs = 3600 * 1000;
+
+    // Simulate MIN_MAX times spanning full 24h in UTC+8 wire space
+    const rawTimes = Array.from({ length: 25 }, (_, h) => startMs + h * hourMs + TZ_SHIFT_MS);
+    const rawVals = Array.from({ length: 25 }, (_, h) => 100 + h * 5);
+
+    mockTestAPI.getFileTimeRange.mockReturnValue({ start: startMs, stop: stopMs });
+    mockTestAPI.getMeasurementData.mockImplementation((chId, _s, _e, _iv, _w, cb) => {
+      cb([{
+        channel_id: chId,
+        measurementData: [rawVals],
+        realStartTime: [rawTimes[0]],
+        pointInterval: [hourMs],
+        times: [rawTimes],
+      }]);
+    });
+
+    const canvas = await renderMainTrendGraphCanvas({
+      mode: 'flow',
+      channels: [{ channel_id: 2, unit_in_ascii: 'm³/h', full_channel_name: 'Main Flow' }],
+      selectedFlowChannelIds: [2],
+      startTimeMs: startMs,
+      stopTimeMs: stopMs,
+      flowUnit: 'm³/h',
+      leakThreshold: 0,
+      orientation: 'landscape',
+    });
+
+    expect(canvas).not.toBeNull();
+    // Extract the curve path that terminates with stroke color '#00ac86' (skipping gridlines)
+    const strokeIdx = lastCtx._ops.findIndex((o) => o.op === 'stroke' && o.color === '#00ac86');
+    expect(strokeIdx).toBeGreaterThan(0);
+    let beginIdx = strokeIdx;
+    while (beginIdx > 0 && lastCtx._ops[beginIdx].op !== 'beginPath') beginIdx--;
+    const xs = lastCtx._ops
+      .slice(beginIdx, strokeIdx)
+      .filter((o) => o.op === 'moveTo' || o.op === 'lineTo')
+      .map((o) => o.x);
+    expect(xs.length).toBe(25);
+    // Must be strictly increasing (no backward jump at the 8-hour mark) and span from left margin to right margin
+    for (let i = 1; i < xs.length; i++) {
+      expect(xs[i]).toBeGreaterThan(xs[i - 1]);
+    }
+    // First point must start near left edge (padLeft = 72), NOT shifted +8h (1/3 across the chart)
+    expect(xs[0]).toBeLessThan(90);
+  });
 });

@@ -26,17 +26,20 @@ import {
   validateVFCurve,
 } from '../../analysis/CompressorEngine.js';
 import {
-  createStreamingAnalyzer,
   validateDualTariff,
   classifyChannel,
+  recomputeReportFromSnapshot,
 } from '../../analysis/LeakEngine.js';
 import {
   AIR_DELIVERY_UNIT,
   convertFlowRate,
 } from '../../analysis/MeasurementUnit.js';
 import AnalysisStore from '../../analysis/AnalysisStore.js';
+import TauriSutoAPI from '../../api/TauriSutoAPI.js';
+import AnalyzeWorkerClient from '../../analysis/AnalyzeWorkerClient.js';
 import { exportReportToPdf } from '../../util/reportPdfExport.js';
 import { renderMainTrendGraphCanvas } from '../../util/reportTrendGraph.js';
+import AnalyzeTrendChart from './AnalyzeTrendChart.jsx';
 import ThresholdPickerDialog from './ThresholdPickerDialog.jsx';
 import ReportSetupDialog from './ReportSetupDialog.jsx';
 import ReportCoverPage from './ReportCoverPage.jsx';
@@ -99,6 +102,7 @@ const Icons = {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 const NO_LEAK_DASH = '---';
+const SHOW_ANALYSIS_JSON_ACTIONS = false;
 
 const notifyApp = (title, message, type = 'info') => {
   if (typeof window !== 'undefined' && typeof window.showAppNotification === 'function') {
@@ -230,7 +234,14 @@ export default function CompressorAnalyze() {
   const [mobileTab, setMobileTab] = useState('config');
   const [reportDetailMode, setReportDetailMode] = useState('compact');
   const [exportingPdf, setExportingPdf] = useState(false);
-  const [trendGraphPreviewUrl, setTrendGraphPreviewUrl] = useState(null);
+  const [allChannels, setAllChannels] = useState([]);
+  const [scanSnapshot, setScanSnapshot] = useState(null);
+  const [snapshotConfig, setSnapshotConfig] = useState(null);
+  const [annotations, setAnnotations] = useState([]);
+  const [curveColors, setCurveColors] = useState({});
+  const abortRef = useRef(null);
+  const runIdRef = useRef(0);
+  const trendChartRef = useRef(null);
 
   // Refs for d3 charts & printable report container
   const pieRef = useRef(null);
@@ -238,6 +249,48 @@ export default function CompressorAnalyze() {
   const flowBarRef = useRef(null);
   const reportContentRef = useRef(null);
   const coverPageRef = useRef(null);
+  const importJsonRef = useRef(null);
+
+  useEffect(() => {
+    if (!scanSnapshot) return;
+    const tariff = dualTariff ? {
+      dualTariff,
+      tariff1StartHour,
+      tariff1EndHour,
+      tariff1Cost,
+      tariff2StartHour,
+      tariff2EndHour,
+      tariff2Cost,
+    } : null;
+    const out = recomputeReportFromSnapshot(scanSnapshot, {
+      energyCostPerKwh: energyCost,
+      tariff,
+      airUnitCost: costPerM3,
+      co2EmissionPerKWh: co2PerKwh,
+      workHourPerYear,
+      targetFlowUnit: airDeliveryUnit,
+      leakThreshold,
+    });
+    if (!out) return;
+    setEnvStats(out.envStats);
+    if (out.mode === 'flow') {
+      setFlowReport(out.flowReport);
+      setSystemResult(null);
+      setSystemFlowResult(null);
+      setSystemComparison(null);
+    } else {
+      setCompressors((previous) => {
+        const selectedById = new Map(out.compressors.map((c) => [c.getInputChannelId(), c]));
+        return previous.map((c) => selectedById.get(c.getInputChannelId()) || c);
+      });
+      setSystemResult(out.system);
+      setSystemFlowResult(out.systemFlow);
+      setSystemComparison(out.systemComparison);
+      setFlowReport(null);
+    }
+  }, [scanSnapshot, energyCost, dualTariff, tariff1StartHour, tariff1EndHour, tariff1Cost,
+    tariff2StartHour, tariff2EndHour, tariff2Cost, costPerM3, co2PerKwh,
+    workHourPerYear, airDeliveryUnit, leakThreshold]);
 
   // Draw compressor charts when results change
   useEffect(() => {
@@ -310,6 +363,10 @@ export default function CompressorAnalyze() {
       if (saved.customerCompany) setCustomerCompany(saved.customerCompany);
       if (saved.commentTitle != null) setCommentTitle(saved.commentTitle);
       if (saved.commentBody != null) setCommentBody(saved.commentBody);
+      if (Array.isArray(saved.annotations)) setAnnotations(saved.annotations);
+      if (saved.curveColors && typeof saved.curveColors === 'object' && !Array.isArray(saved.curveColors)) {
+        setCurveColors(saved.curveColors);
+      }
     }
 
     let initStartStr = saved?.startTimeStr || '';
@@ -329,6 +386,7 @@ export default function CompressorAnalyze() {
     TestAPI.getChannels((res) => {
       if (cancelled) return;
       const chs = res ? res.logging_chs || [] : [];
+      setAllChannels(chs);
       const flows = chs.filter((ch) => classifyChannel(ch.unit_in_ascii) === 'flow');
       const elecCount = chs.filter((ch) => {
         const kind = classifyChannel(ch.unit_in_ascii);
@@ -385,8 +443,8 @@ export default function CompressorAnalyze() {
         setSystemFlowResult(null);
         setSystemComparison(null);
         setFlowReport(null);
-        setTrendGraphPreviewUrl(null);
         setLeakThreshold(0);
+        setCurveColors({});
       } else if (evt.type === 'update' && evt.state && evt.state.leakThreshold != null) {
         setLeakThreshold(evt.state.leakThreshold);
       }
@@ -413,8 +471,150 @@ export default function CompressorAnalyze() {
       customerCompany,
       commentTitle,
       commentBody,
+      annotations,
       ...overrides,
     });
+  };
+
+  const handleCurveColorsChange = (nextColors) => {
+    setCurveColors(nextColors);
+    const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+    if (fileKey) AnalysisStore.saveAnalysisState(fileKey, { curveColors: nextColors, leakThreshold });
+  };
+
+  const downloadTextFile = async (filename, text, mimeType) => {
+    const bytes = new TextEncoder().encode(text);
+    if (TauriSutoAPI.isAvailable?.()) {
+      const saved = await TauriSutoAPI.saveBinaryFile(filename, bytes);
+      if (!saved) throw new Error('Save cancelled.');
+      return;
+    }
+    const blob = new Blob([bytes], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportJson = async () => {
+    const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+    try {
+      const json = AnalysisStore.exportAnalysisJson(fileKey);
+      if (!json) throw new Error('No saved analysis state.');
+      await downloadTextFile(`${fileKey || 'analysis'}.s4a-analyze.json`, json, 'application/json');
+      notifyApp(intl.get('COMP_EXPORT_JSON') || 'Export JSON', 'Analysis exported.', 'success');
+    } catch (e) {
+      notifyApp(intl.get('COMP_EXPORT_JSON') || 'Export JSON', e.message, 'error');
+    }
+  };
+
+  const handleImportJson = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+    try {
+      const text = await file.text();
+      const state = AnalysisStore.importAnalysisJson(fileKey, text);
+      if (state?.leakThreshold != null) setLeakThreshold(state.leakThreshold);
+      if (state?.compressors) setCompressors(state.compressors);
+      if (Array.isArray(state?.annotations)) setAnnotations(state.annotations);
+      if (state?.curveColors && typeof state.curveColors === 'object' && !Array.isArray(state.curveColors)) {
+        setCurveColors(state.curveColors);
+      } else {
+        setCurveColors({});
+      }
+      if (state?.analyzeMode) setAnalyzeMode(state.analyzeMode);
+      notifyApp(intl.get('COMP_IMPORT_JSON') || 'Import JSON', 'Analysis imported.', 'success');
+    } catch (e) {
+      notifyApp(intl.get('COMP_IMPORT_JSON') || 'Import JSON', e.message, 'error');
+    }
+  };
+
+  const handleExportCsv = async () => {
+    try {
+      let rows;
+      let filename;
+      if (analyzeMode === 'flow' && flowReport) {
+        const flowU = flowReport.flowUnit || airDeliveryUnit;
+        const volU = flowReport.consumptionUnit || 'm\u00B3';
+        rows = [[
+          'Channel', 'Source Unit', 'Valid Hours',
+          `Avg Flow (${flowU})`, `Max Flow (${flowU})`, `Min Flow (${flowU})`,
+          `Total Delivery (${volU})`, `1-Yr Delivery (${volU})`,
+          `Total Cost (${currency})`, `1-Yr Cost (${currency})`,
+        ]];
+        (flowReport.channels || []).forEach((ch) => {
+          rows.push([
+            ch.name || '',
+            ch.sourceUnit || '',
+            (ch.validHours ?? 0).toFixed(2),
+            (ch.averageFlow ?? 0).toFixed(2),
+            (ch.maxFlow ?? 0).toFixed(2),
+            (ch.minFlow ?? 0).toFixed(2),
+            (ch.totalAirDelivery ?? 0).toFixed(2),
+            (ch.totalAirDeliveryOneYear ?? 0).toFixed(2),
+            (ch.totalCost ?? 0).toFixed(2),
+            (ch.totalCostOneYear ?? 0).toFixed(2),
+          ]);
+        });
+        rows.push([
+          'Total',
+          '',
+          (flowReport.validHours ?? 0).toFixed(2),
+          (flowReport.averageFlow ?? 0).toFixed(2),
+          (flowReport.maxFlow ?? 0).toFixed(2),
+          (flowReport.minFlow ?? 0).toFixed(2),
+          (flowReport.totalAirDelivery ?? 0).toFixed(2),
+          (flowReport.totalAirDeliveryOneYear ?? 0).toFixed(2),
+          (flowReport.totalCost ?? 0).toFixed(2),
+          (flowReport.totalCostOneYear ?? 0).toFixed(2),
+        ]);
+        filename = 'flow-analysis.csv';
+      } else {
+        const volU = systemResult?.consumptionUnit || 'm\u00B3';
+        rows = [[
+          'Compressor', 'State', 'Full Load (h)', 'Unload (h)', 'Stopped (h)',
+          'Energy (kWh)', `Cost (${currency})`, `Air Delivery (${volU})`, `Specific Power (kWh/${volU})`,
+        ]];
+        compressors.forEach((comp) => {
+          rows.push([
+            comp.Description || '',
+            comp.Selected ? 'Selected' : 'Unselected',
+            (comp.FullLoadHours ?? 0).toFixed(2),
+            (comp.UnLoadHours ?? 0).toFixed(2),
+            (comp.NoLoadHours ?? 0).toFixed(2),
+            (comp.TotalEnergyConsumption ?? 0).toFixed(2),
+            (comp.TotalCost ?? 0).toFixed(2),
+            (comp.TotalAirDeliveryAmount ?? 0).toFixed(2),
+            (comp.SpecificPower ?? 0).toFixed(4),
+          ]);
+        });
+        if (systemResult) {
+          rows.push([
+            'Total',
+            '',
+            (systemResult.totalFullLoadHours ?? 0).toFixed(2),
+            (systemResult.totalUnLoadHours ?? 0).toFixed(2),
+            (systemResult.totalNoLoadHours ?? 0).toFixed(2),
+            (systemResult.totalEnergyConsumption ?? 0).toFixed(2),
+            (systemResult.totalCost ?? 0).toFixed(2),
+            (systemResult.totalAirDelivery ?? 0).toFixed(2),
+            (systemResult.specificPower ?? 0).toFixed(4),
+          ]);
+        }
+        filename = 'compressor-analysis.csv';
+      }
+      const csv = '\uFEFF' + rows.map((row) => row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+      await downloadTextFile(filename, csv, 'text/csv;charset=utf-8');
+      notifyApp(intl.get('COMP_EXPORT_CSV') || 'Export CSV', 'CSV exported.', 'success');
+    } catch (e) {
+      notifyApp(intl.get('COMP_EXPORT_CSV') || 'Export CSV', e.message, 'error');
+    }
   };
 
   const handleSaveReportSetup = (setup) => {
@@ -430,16 +630,6 @@ export default function CompressorAnalyze() {
       commentTitle: setup.commentTitle,
       commentBody: setup.commentBody,
     });
-  };
-
-  const handleCalibrateInGraphicView = () => {
-    persistCurrentAnalysisState();
-    AnalysisStore.setPendingGraphicAction({
-      openAnalyze: true,
-      viewMode: 'raw',
-      openLeakage: true,
-    });
-    window.dispatchEvent(new CustomEvent('s4a:openGraphicAnalyze'));
   };
 
   const toggleFlowChannelSelection = (chId) => {
@@ -518,9 +708,9 @@ export default function CompressorAnalyze() {
     } else if (field === 'VFSystemPressure') {
       comp.setSystemPressure(value);
     } else if (field === 'FullLoadCurrentThreshold') {
-      comp.syncThresholds(value, comp.NoLoadCurrentThreshold, false);
+      comp.syncThresholds(value, comp.NoLoadCurrentThreshold, true);
     } else if (field === 'NoLoadCurrentThreshold') {
-      comp.syncThresholds(comp.FullLoadCurrentThreshold, value, false);
+      comp.syncThresholds(comp.FullLoadCurrentThreshold, value, true);
     } else if (field === 'AirDeliveryUnit') {
       const oldUnit = comp.AirDeliveryUnit || 'm\u00B3/h';
       if (comp.FullLoadAirDelivery > 0 && oldUnit !== value) {
@@ -528,7 +718,13 @@ export default function CompressorAnalyze() {
       }
       comp.AirDeliveryUnit = value;
     } else if (field === 'VFCosPhi') {
-      comp.VFCosPhi = Math.max(0.1, Math.min(1, Number(value) || 0.9));
+      comp.VFCosPhi = Math.max(0.1, Math.min(1, Number(value) || 0.96));
+      comp._calculateVFAmpAndLinearCoefficiency();
+    } else if (field === 'UseCustomVoltage') {
+      comp.UseCustomVoltage = Boolean(value);
+      comp._calculateVFAmpAndLinearCoefficiency();
+    } else if (field === 'SupplyVoltage') {
+      comp.SupplyVoltage = Math.max(100, Number(value) || 400);
       comp._calculateVFAmpAndLinearCoefficiency();
     } else {
       comp[field] = value;
@@ -542,7 +738,11 @@ export default function CompressorAnalyze() {
     const comp = updated[selectedCompIdx];
     if (!comp) return;
 
-    comp[pointField] = numericVal;
+    if (pointField.startsWith('VFAirDelivery')) {
+      comp[pointField] = convertFlowRate(numericVal, airDeliveryUnit, 'm\u00B3/min');
+    } else {
+      comp[pointField] = numericVal;
+    }
     comp.VFCustomCurve = true;
     const check = getEditingVFValidation(comp);
     if (check.valid) {
@@ -600,7 +800,7 @@ export default function CompressorAnalyze() {
     const updated = [...editingCompressors];
     const comp = updated[selectedCompIdx];
     if (!comp) return;
-    comp.syncThresholds(fullLoadThreshold, noLoadThreshold, false);
+    comp.syncThresholds(fullLoadThreshold, noLoadThreshold, true);
     setEditingCompressors(updated);
   };
 
@@ -745,7 +945,12 @@ export default function CompressorAnalyze() {
       const startMs = reqStartStr ? (parseDateTimeStr(reqStartStr, false)?.getTime() ?? null) : null;
       const stopMs = reqStopStr ? (parseDateTimeStr(reqStopStr, true)?.getTime() ?? null) : null;
 
-      const session = createStreamingAnalyzer({
+      if (abortRef.current) abortRef.current.close();
+      const client = new AnalyzeWorkerClient();
+      abortRef.current = client;
+      const runId = ++runIdRef.current;
+
+      await client.init({
         mode: effectiveMode,
         compressors: comps,
         channels,
@@ -787,6 +992,7 @@ export default function CompressorAnalyze() {
       const totalPagesToScan = Math.max(1, endPage - startPage + 1);
 
       for (let page = startPage; page <= endPage; page++) {
+        if (runId !== runIdRef.current) throw new Error('Analysis cancelled');
         const res = await new Promise((resolve) => {
           TestAPI.getTablePage(page, pageSize, neededChannelIds, (val) => resolve(val || { rows: [] }));
         });
@@ -796,15 +1002,33 @@ export default function CompressorAnalyze() {
             setProgress(1);
             break;
           }
-          session.feedRows(rows);
+          await client.feedRows(rows);
         }
         setProgress(0.05 + 0.95 * ((page - startPage + 1) / totalPagesToScan));
-        if ((page - startPage) % 4 === 3) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
       }
 
-      const finalOut = session.finalize();
+      if (runId !== runIdRef.current) throw new Error('Analysis cancelled');
+      const { snapshot } = await client.finalize();
+      setScanSnapshot(snapshot);
+      setSnapshotConfig({
+        mode: effectiveMode,
+        startTimeStr: reqStartStr,
+        stopTimeStr: reqStopStr,
+        systemFlowChannelId: effectiveSysFlowId,
+        selectedFlowChannelIds: activeFlowIds,
+        voltage,
+        compressors: comps.map((c) => c.toJSON ? c.toJSON() : c),
+      });
+      const finalOut = recomputeReportFromSnapshot(snapshot, {
+        energyCostPerKwh: energyCost,
+        tariff: dualTariff ? tariffConfig : null,
+        airUnitCost: costPerM3,
+        co2EmissionPerKWh: co2PerKwh,
+        workHourPerYear,
+        targetFlowUnit: airDeliveryUnit,
+        leakThreshold: reqLeakThreshold,
+      });
+      if (!finalOut) throw new Error('Unable to build analysis snapshot.');
       setEnvStats(finalOut.envStats);
 
       if (effectiveMode === 'flow') {
@@ -832,27 +1056,11 @@ export default function CompressorAnalyze() {
         compressors: comps,
       });
 
-      // Render on-screen Trend Graph preview image asynchronously (non-blocking)
-      renderMainTrendGraphCanvas({
-        mode: effectiveMode,
-        channels,
-        compressors: comps,
-        selectedFlowChannelIds: activeFlowIds,
-        systemFlowChannelId: effectiveSysFlowId,
-        startTimeMs: startMs,
-        stopTimeMs: stopMs,
-        flowUnit: airDeliveryUnit,
-        leakThreshold: reqLeakThreshold,
-        title: intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph',
-        orientation: 'landscape',
-      })
-        .then((canvas) => {
-          setTrendGraphPreviewUrl(canvas ? canvas.toDataURL('image/png') : null);
-        })
-        .catch(() => {
-          setTrendGraphPreviewUrl(null);
-        });
     } catch (e) {
+      if (e?.message === 'Analysis cancelled') {
+        setLoading(false);
+        return;
+      }
       console.error('Analysis error:', e);
       setError((intl.get('COMP_ERR_ANALYSIS_FAILED') || 'Analysis failed: ') + e.message);
     }
@@ -879,15 +1087,19 @@ export default function CompressorAnalyze() {
     const g = svg.append('g').attr('transform', `translate(${cx}, ${cy})`);
 
     const activeComps = compressors.filter((c) => c.Selected);
+    const compCount = activeComps.length || 1;
+    // Normalize per-state hours by number of selected compressors so slices and percentages
+    // represent fleet-average utilization over the measurement period (always summing to 100%).
     const pieData = [
-      { label: intl.get('COMP_FULL_LOAD') || 'Full Load', value: activeComps.reduce((s, c) => s + c.FullLoadHours, 0), color: '#00ac86' },
-      { label: intl.get('COMP_UNLOAD') || 'Unload', value: activeComps.reduce((s, c) => s + c.UnLoadHours, 0), color: '#f59e0b' },
-      { label: intl.get('COMP_NO_LOAD') || 'No Load', value: activeComps.reduce((s, c) => s + c.NoLoadHours, 0), color: '#ef4444' },
+      { label: intl.get('COMP_FULL_LOAD') || 'Full Load', value: activeComps.reduce((s, c) => s + c.FullLoadHours, 0) / compCount, color: '#00ac86' },
+      { label: intl.get('COMP_UNLOAD') || 'Unload', value: activeComps.reduce((s, c) => s + c.UnLoadHours, 0) / compCount, color: '#f59e0b' },
+      { label: intl.get('COMP_NO_LOAD') || 'Stopped', value: activeComps.reduce((s, c) => s + c.NoLoadHours, 0) / compCount, color: '#ef4444' },
     ].filter((d) => d.value > 0);
 
     if (pieData.length === 0) return;
 
-    const totalHours = pieData.reduce((s, d) => s + d.value, 0) || 1;
+    const pieSum = pieData.reduce((s, d) => s + d.value, 0) || 1;
+    const periodHours = systemResult?.validHours || pieSum;
     const pie = d3.pie().value((d) => d.value).sort(null);
     const arc = d3.arc().innerRadius(42).outerRadius(radius);
     const arcHover = d3.arc().innerRadius(42).outerRadius(radius + 6);
@@ -907,14 +1119,14 @@ export default function CompressorAnalyze() {
         d3.select(this).transition().duration(180).attr('d', arc);
       });
 
-    // Center total hours readout inside donut
+    // Center audit period duration readout inside donut
     g.append('text')
       .attr('text-anchor', 'middle')
       .attr('y', -2)
       .attr('font-size', 14)
       .attr('font-weight', 800)
       .attr('fill', '#0f172a')
-      .text(fmtHrs(totalHours));
+      .text(fmtHrs(periodHours));
     g.append('text')
       .attr('text-anchor', 'middle')
       .attr('y', 14)
@@ -928,7 +1140,7 @@ export default function CompressorAnalyze() {
     const legendStartY = Math.max(18, (height - pieData.length * rowHeight) / 2 + 4);
     const legend = svg.append('g').attr('transform', `translate(232, ${legendStartY})`);
     pieData.forEach((d, i) => {
-      const pct = ((d.value / totalHours) * 100).toFixed(1);
+      const pct = ((d.value / pieSum) * 100).toFixed(1);
       const leg = legend.append('g').attr('transform', `translate(0, ${i * rowHeight})`);
       leg.append('rect').attr('width', 12).attr('height', 12).attr('y', 1).attr('fill', d.color).attr('rx', 2);
       leg.append('text')
@@ -982,8 +1194,7 @@ export default function CompressorAnalyze() {
     if (data.length === 0) return;
 
     const x0 = d3.scaleBand().domain(data.map((d) => d.id)).range([margin.left, width - margin.right]).padding(0.18);
-    const x1 = d3.scaleBand().domain(['full', 'unload', 'noload']).range([0, x0.bandwidth()]).padding(0.06);
-    const yMax = Math.max(1, (d3.max(data, (d) => Math.max(d.full, d.unload, d.noload)) || 1) * 1.15);
+    const yMax = Math.max(1, (d3.max(data, (d) => d.full + d.unload + d.noload) || 1) * 1.15);
     const y = d3.scaleLinear().domain([0, yMax]).range([height - margin.bottom, margin.top]);
 
     // Subtle horizontal gridlines
@@ -1001,16 +1212,28 @@ export default function CompressorAnalyze() {
     const colorMap = { full: '#00ac86', unload: '#f59e0b', noload: '#ef4444' };
 
     data.forEach((d) => {
+      let cumulative = 0;
       ['full', 'unload', 'noload'].forEach((key) => {
         if (d[key] <= 0) return;
-        svg.append('rect')
-          .attr('x', x0(d.id) + x1(key))
-          .attr('y', y(d[key]))
-          .attr('width', x1.bandwidth())
-          .attr('height', Math.max(0, y(0) - y(d[key])))
+        const y0 = cumulative;
+        cumulative += d[key];
+        const rect = svg.append('rect')
+          .attr('x', x0(d.id))
+          .attr('y', y(cumulative))
+          .attr('width', x0.bandwidth())
+          .attr('height', Math.max(0, y(y0) - y(cumulative)))
           .attr('fill', colorMap[key])
           .attr('rx', 2.5);
+        rect.append('title').text(`${key}: ${fmt(d[key], 1)} kWh`);
       });
+      svg.append('text')
+        .attr('x', x0(d.id) + x0.bandwidth() / 2)
+        .attr('y', y(d.full + d.unload + d.noload) - 6)
+        .attr('text-anchor', 'middle')
+        .attr('font-size', 10)
+        .attr('font-weight', 800)
+        .attr('fill', '#0f172a')
+        .text(fmt(d.total, 1) + ' kWh');
     });
 
     // Explicit bottom X-axis & left Y-axis with concrete stroke colors (so html2canvas always renders them crisply)
@@ -1051,7 +1274,7 @@ export default function CompressorAnalyze() {
     const legData = [
       { label: intl.get('COMP_FULL_LOAD') || 'Full Load', color: '#00ac86' },
       { label: intl.get('COMP_UNLOAD') || 'Unload', color: '#f59e0b' },
-      { label: intl.get('COMP_NO_LOAD') || 'No Load', color: '#ef4444' },
+      { label: intl.get('COMP_NO_LOAD') || 'Stopped', color: '#ef4444' },
     ];
     const legend = svg.append('g').attr('transform', `translate(${width - margin.right + 16}, ${margin.top + 12})`);
     legData.forEach((d, i) => {
@@ -1183,24 +1406,24 @@ export default function CompressorAnalyze() {
 
       let trendGraphCanvas = null;
       if (effTrend) {
-        const chs = await new Promise((resolve) => {
-          TestAPI.getChannels((res) => resolve(res ? res.logging_chs || [] : []));
-        });
         const startMs = startTimeStr ? (parseDateTimeStr(startTimeStr, false)?.getTime() ?? null) : null;
         const stopMs = stopTimeStr ? (parseDateTimeStr(stopTimeStr, true)?.getTime() ?? null) : null;
-        trendGraphCanvas = await renderMainTrendGraphCanvas({
-          mode: analyzeMode,
-          channels: chs,
-          compressors,
-          selectedFlowChannelIds,
-          systemFlowChannelId,
-          startTimeMs: startMs,
-          stopTimeMs: stopMs,
-          flowUnit: airDeliveryUnit,
-          leakThreshold,
-          title: intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph',
-          orientation: effOrientation,
-        });
+        trendGraphCanvas = await trendChartRef.current?.exportToCanvas(2);
+        if (!trendGraphCanvas) {
+          trendGraphCanvas = await renderMainTrendGraphCanvas({
+            mode: analyzeMode,
+            channels: allChannels,
+            compressors,
+            selectedFlowChannelIds,
+            systemFlowChannelId,
+            startTimeMs: startMs,
+            stopTimeMs: stopMs,
+            flowUnit: airDeliveryUnit,
+            leakThreshold,
+            title: intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph',
+            orientation: effOrientation,
+          });
+        }
       }
 
       const res = await exportReportToPdf(reportContentRef.current, prefix, {
@@ -1280,7 +1503,8 @@ export default function CompressorAnalyze() {
     setSystemFlowResult(null);
     setSystemComparison(null);
     setFlowReport(null);
-    setTrendGraphPreviewUrl(null);
+    setScanSnapshot(null);
+    setSnapshotConfig(null);
     setError(null);
   };
 
@@ -1385,7 +1609,21 @@ export default function CompressorAnalyze() {
                   setSystemFlowChannelId(null);
                 } else {
                   const matched = flowChannels.find((f) => String(f.channel_id) === val);
-                  setSystemFlowChannelId(matched ? matched.channel_id : val);
+                  const nextSysId = matched ? matched.channel_id : val;
+                  setSystemFlowChannelId(nextSysId);
+                  // Prevent the same flow sensor from being simultaneously bound to a compressor
+                  setCompressors((prev) => {
+                    const hasConflict = prev.some((c) => c.flowChannelId != null && String(c.flowChannelId) === String(nextSysId));
+                    if (!hasConflict) return prev;
+                    return prev.map((c) => {
+                      if (c.flowChannelId != null && String(c.flowChannelId) === String(nextSysId)) {
+                        const cloned = c.clone();
+                        cloned.flowChannelId = null;
+                        return cloned;
+                      }
+                      return c;
+                    });
+                  });
                 }
               }}
             >
@@ -1619,32 +1857,6 @@ export default function CompressorAnalyze() {
             value={leakThreshold}
             onChange={(e) => setLeakThreshold(parseFloat(e.target.value) || 0)}
           />
-          <button
-            type="button"
-            onClick={handleCalibrateInGraphicView}
-            style={{
-              width: '100%',
-              marginTop: '6px',
-              padding: '7px 10px',
-              background: '#f8fafc',
-              color: '#00ac86',
-              border: '1px solid rgba(0, 172, 134, 0.45)',
-              borderRadius: '6px',
-              fontSize: '12px',
-              fontWeight: 700,
-              cursor: 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '6px',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-            </svg>
-            <span>{intl.get('COMP_CALIBRATE_IN_GRAPHIC_VIEW') || 'Calibrate in Graphic View'}</span>
-          </button>
         </div>
 
         {analyzeMode !== 'flow' && (
@@ -1733,6 +1945,18 @@ export default function CompressorAnalyze() {
               <div className="mono-num" style={{ fontSize: '11px', marginTop: '6px', color: '#64748b' }}>
                 {intl.get('COMP_PERCENT_LOADED', { percent: (progress * 100).toFixed(0) }) || `${(progress * 100).toFixed(0)}% loaded`}
               </div>
+              <button
+                type="button"
+                className="sidebar-reload-btn"
+                style={{ marginTop: '12px' }}
+                onClick={() => {
+                  ++runIdRef.current;
+                  abortRef.current?.close();
+                  setLoading(false);
+                }}
+              >
+                {intl.get('COMP_CANCEL_ANALYSIS') || 'Cancel Analysis'}
+              </button>
             </div>
           </div>
         ) : activeReportReady ? (
@@ -1748,6 +1972,26 @@ export default function CompressorAnalyze() {
                 </p>
               </div>
               <div className="report-header-actions">
+                {SHOW_ANALYSIS_JSON_ACTIONS && (
+                  <>
+                    <input
+                      ref={importJsonRef}
+                      type="file"
+                      accept=".json"
+                      hidden
+                      onChange={handleImportJson}
+                    />
+                    <button type="button" className="atc-chip-btn no-print" onClick={handleExportJson}>
+                      {intl.get('COMP_EXPORT_JSON') || 'Export JSON'}
+                    </button>
+                    <button type="button" className="atc-chip-btn no-print" onClick={() => importJsonRef.current?.click()}>
+                      {intl.get('COMP_IMPORT_JSON') || 'Import JSON'}
+                    </button>
+                  </>
+                )}
+                <button type="button" className="atc-chip-btn no-print" onClick={handleExportCsv}>
+                  {intl.get('COMP_EXPORT_CSV') || 'Export CSV'}
+                </button>
                 {analyzeMode !== 'flow' && (
                   <div className="report-view-toggle" role="group" aria-label={intl.get('COMP_REPORT_VIEW_MODE') || 'Report Detail Level'}>
                     <button
@@ -1807,16 +2051,37 @@ export default function CompressorAnalyze() {
               </p>
             </div>
 
-            {/* On-screen Trend Graph Preview Image (dedicated full-page high-DPI graph is inserted as PDF Page 2) */}
-            {trendGraphPreviewUrl && (
-              <div className="chart-card trend-graph-preview-card" style={{ padding: '12px' }}>
-                <img
-                  src={trendGraphPreviewUrl}
-                  alt={intl.get('COMP_TREND_GRAPH_PAGE_TITLE') || 'Measurement Trend Graph'}
-                  style={{ width: '100%', height: 'auto', display: 'block', borderRadius: '4px' }}
-                />
+            {snapshotConfig && (
+              snapshotConfig.mode !== analyzeMode ||
+              snapshotConfig.startTimeStr !== startTimeStr ||
+              snapshotConfig.stopTimeStr !== stopTimeStr ||
+              snapshotConfig.systemFlowChannelId !== systemFlowChannelId ||
+              snapshotConfig.voltage !== voltage ||
+              JSON.stringify(snapshotConfig.selectedFlowChannelIds) !== JSON.stringify(selectedFlowChannelIds) ||
+              (analyzeMode !== 'flow' && JSON.stringify(snapshotConfig.compressors) !== JSON.stringify(compressors.map((c) => (c.toJSON ? c.toJSON() : c))))
+            ) && (
+              <div className="no-print" style={{ padding: '8px 12px', background: '#fef3c7', color: '#92400e', border: '1px solid #fde68a', borderRadius: '8px', fontWeight: 700, fontSize: 12 }}>
+                {intl.get('COMP_SETTINGS_CHANGED_RERUN') || 'Settings changed — Run Analysis'}
               </div>
             )}
+
+            <AnalyzeTrendChart
+              ref={trendChartRef}
+              mode={analyzeMode}
+              compressors={compressors}
+              channels={allChannels}
+              selectedFlowChannelIds={selectedFlowChannelIds}
+              systemFlowChannelId={systemFlowChannelId}
+              startTimeMs={startTimeStr ? parseDateTimeStr(startTimeStr, false)?.getTime() ?? null : null}
+              stopTimeMs={stopTimeStr ? parseDateTimeStr(stopTimeStr, true)?.getTime() ?? null : null}
+              flowUnit={airDeliveryUnit}
+              leakThreshold={leakThreshold}
+              onChangeLeakThreshold={(value) => setLeakThreshold(Math.round((Number(value) || 0) * 100) / 100)}
+              annotations={annotations}
+              onChangeAnnotations={setAnnotations}
+              seriesColors={curveColors}
+              onChangeSeriesColors={handleCurveColorsChange}
+            />
 
             {/* ── MODE A: FLOW ANALYSES REPORT ── */}
             {analyzeMode === 'flow' && flowReport && (
@@ -1982,6 +2247,52 @@ export default function CompressorAnalyze() {
             {/* ── MODE B & C: COMPRESSOR / SYSTEM ANALYSES REPORT ── */}
             {analyzeMode !== 'flow' && systemResult && (
               <>
+                {(() => {
+                  const unconfiguredCount = selectedComps.filter(
+                    (c) => c.Type === COMPRESSOR_TYPE_LOAD_UNLOAD && !c.isFlowChannel && c.flowChannelId == null && !(c.FullLoadAirDelivery > 0)
+                  ).length;
+                  if (unconfiguredCount === 0) return null;
+                  return (
+                    <div
+                      className="no-print"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        padding: '10px 14px',
+                        marginBottom: '12px',
+                        borderRadius: '8px',
+                        backgroundColor: '#fffbeb',
+                        border: '1px solid #fcd34d',
+                        color: '#92400e',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span>
+                        {intl.get('COMP_UNCONFIGURED_FAD_NOTICE', { count: unconfiguredCount })
+                          || `${unconfiguredCount} fixed-speed compressor(s) have Air Delivery (FAD) set to 0. Enter nameplate FAD in Configure Compressors to calculate air delivery and specific power.`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleOpenSettings}
+                        style={{
+                          flexShrink: 0,
+                          padding: '5px 10px',
+                          borderRadius: '6px',
+                          border: '1px solid #f59e0b',
+                          backgroundColor: '#ffffff',
+                          color: '#92400e',
+                          fontSize: '12px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {intl.get('COMP_CONFIGURE_COMPRESSORS') || 'Configure Compressors'}
+                      </button>
+                    </div>
+                  );
+                })()}
                 <div className="metrics-grid">
                   <div className="metric-card">
                     <div className="metric-icon-wrap primary"><Icons.Energy /></div>
@@ -2261,12 +2572,12 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">—</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</td>
+                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'Stopped (h)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.NoLoadHours)}</td>)}
                               <td className="mono-num caa-total-col">{fmtHrs(systemResult.totalNoLoadHours)}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_TH_NO_LOAD_PCT') || 'No Load (%)'}</td>
+                              <td>{intl.get('COMP_TH_NO_LOAD_PCT') || 'Stopped (%)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtPct(c.NoLoadPercentageMeasurementInterval)}</td>)}
                               <td className="mono-num caa-total-col">—</td>
                             </tr>
@@ -2295,7 +2606,7 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalUnLoadEnergy)}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_NO_LOAD_ENERGY') || 'No Load Energy (kWh)'}</td>
+                              <td>{intl.get('COMP_NO_LOAD_ENERGY') || 'Stopped Energy (kWh)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.NoLoadEnergyConsumption)}</td>)}
                               <td className="mono-num caa-total-col">{fmtKwh(systemResult.totalNoLoadEnergy)}</td>
                             </tr>
@@ -2315,7 +2626,7 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">{fmtCost(systemResult.totalUnLoadCost)}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_NO_LOAD_COST') || 'No Load Cost'}</td>
+                              <td>{intl.get('COMP_NO_LOAD_COST') || 'Stopped Cost'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.NoLoadEnergyCost)}</td>)}
                               <td className="mono-num caa-total-col">{fmtCost(systemResult.totalNoLoadCost)}</td>
                             </tr>
@@ -2391,7 +2702,7 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">{fmtHrs(selectedComps.reduce((s, c) => s + c.UnLoadHoursOneYear, 0))}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</td>
+                              <td>{intl.get('COMP_TH_NO_LOAD_H') || 'Stopped (h)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtHrs(c.NoLoadHoursOneYear)}</td>)}
                               <td className="mono-num caa-total-col">{fmtHrs(selectedComps.reduce((s, c) => s + c.NoLoadHoursOneYear, 0))}</td>
                             </tr>
@@ -2416,7 +2727,7 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">{fmtKwh(selectedComps.reduce((s, c) => s + c.UnLoadEnergyConsumptionOneYear, 0))}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_NO_LOAD_ENERGY_1YR') || 'No Load Energy (1 yr)'}</td>
+                              <td>{intl.get('COMP_NO_LOAD_ENERGY_1YR') || 'Stopped Energy (1 yr)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtKwh(c.NoLoadEnergyConsumptionOneYear)}</td>)}
                               <td className="mono-num caa-total-col">{fmtKwh(selectedComps.reduce((s, c) => s + c.NoLoadEnergyConsumptionOneYear, 0))}</td>
                             </tr>
@@ -2436,7 +2747,7 @@ export default function CompressorAnalyze() {
                               <td className="mono-num caa-total-col">{fmtCost(selectedComps.reduce((s, c) => s + c.UnLoadEnergyCostOneYear, 0))}</td>
                             </tr>
                             <tr>
-                              <td>{intl.get('COMP_NO_LOAD_COST_1YR') || 'No Load Cost (1 yr)'}</td>
+                              <td>{intl.get('COMP_NO_LOAD_COST_1YR') || 'Stopped Cost (1 yr)'}</td>
                               {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtCost(c.NoLoadEnergyCostOneYear)}</td>)}
                               <td className="mono-num caa-total-col">{fmtCost(selectedComps.reduce((s, c) => s + c.NoLoadEnergyCostOneYear, 0))}</td>
                             </tr>
@@ -2495,7 +2806,7 @@ export default function CompressorAnalyze() {
                               <th>{intl.get('COMP_TH_FULL_PCT') || 'Full (%)'}</th>
                               <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
                               <th>{intl.get('COMP_TH_UNLOAD_PCT') || 'Unload (%)'}</th>
-                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
+                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'Stopped (h)'}</th>
                               <th>{intl.get('COMP_TH_TOTAL_H') || 'Total (h)'}</th>
                               <th>{intl.get('COMP_TH_STARTS') || 'Starts (#)'}</th>
                               <th>{intl.get('COMP_TH_CYCLES') || 'Cycles (#)'}</th>
@@ -2566,7 +2877,7 @@ export default function CompressorAnalyze() {
                               <th>{`${intl.get('COMP_TOTAL_AIR_DELIVERY_1YR') || 'Air Delivery (1 yr)'} (${systemResult.consumptionUnit})`}</th>
                               <th>{intl.get('COMP_TH_FULL_LOAD_H') || 'Full Load (h)'}</th>
                               <th>{intl.get('COMP_TH_UNLOAD_H') || 'Unload (h)'}</th>
-                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'No Load (h)'}</th>
+                              <th>{intl.get('COMP_TH_NO_LOAD_H') || 'Stopped (h)'}</th>
                               <th>{intl.get('COMP_STARTS_1YR') || 'Starts (1 yr)'}</th>
                               <th>{intl.get('COMP_CYCLES_1YR') || 'Cycles (1 yr)'}</th>
                               {showCO2 && <th>{intl.get('COMP_TH_CO2_KG') || 'CO₂ (kg)'}</th>}
@@ -2754,11 +3065,25 @@ export default function CompressorAnalyze() {
                           }}
                         >
                           <MenuItem value="">{intl.get('COMP_NONE') || 'None'}</MenuItem>
-                          {flowChannels.map((ch) => (
-                            <MenuItem key={ch.channel_id} value={ch.channel_id}>
-                              {ch.full_channel_name || ch.logic_channel_description || ch.channel_id}
-                            </MenuItem>
-                          ))}
+                          {flowChannels.map((ch) => {
+                            const usedByOther = editingCompressors.some(
+                              (other, idx) => idx !== selectedCompIdx && other.flowChannelId != null && String(other.flowChannelId) === String(ch.channel_id)
+                            );
+                            const usedBySystem = analyzeMode === 'system'
+                              && systemFlowChannelId != null
+                              && String(systemFlowChannelId) === String(ch.channel_id);
+                            const isCurrent = currentEditingComp.flowChannelId != null
+                              && String(currentEditingComp.flowChannelId) === String(ch.channel_id);
+                            const disabled = !isCurrent && (usedByOther || usedBySystem);
+                            const suffix = usedBySystem
+                              ? ` (${intl.get('COMP_FLOW_USED_BY_SYSTEM') || 'System Flow'})`
+                              : (usedByOther ? ` (${intl.get('COMP_FLOW_IN_USE') || 'In Use'})` : '');
+                            return (
+                              <MenuItem key={ch.channel_id} value={ch.channel_id} disabled={disabled}>
+                                {(ch.full_channel_name || ch.logic_channel_description || ch.channel_id) + suffix}
+                              </MenuItem>
+                            );
+                          })}
                         </Select>
                       </FormControl>
                     </div>
@@ -2879,12 +3204,56 @@ export default function CompressorAnalyze() {
                                 size="small"
                               />
                             </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '8px' }}>
+                                <FormControlLabel
+                                  control={
+                                    <Switch
+                                      checked={Boolean(currentEditingComp.UseCustomVoltage)}
+                                      onChange={(e) => handleUpdateEditingComp('UseCustomVoltage', e.target.checked)}
+                                      color="primary"
+                                    />
+                                  }
+                                  label={intl.get('COMP_USE_CUSTOM_VOLTAGE') || 'Use custom voltage'}
+                                />
+                                {currentEditingComp.UseCustomVoltage && (
+                                  <TextField
+                                    label={intl.get('COMP_SUPPLY_VOLTAGE') || 'Supply Voltage (V)'}
+                                    type="number"
+                                    size="small"
+                                    value={currentEditingComp.SupplyVoltage}
+                                    inputProps={{ min: '100', step: '10' }}
+                                    onChange={(e) => handleUpdateEditingComp('SupplyVoltage', Number(e.target.value) || 400)}
+                                  />
+                                )}
+                              </div>
                           </>
                         )}
                       </div>
                     ) : (
                       /* Variable Frequency Settings (Preset + Editable 8-Point Curve) */
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginTop: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                          <FormControlLabel
+                            control={
+                              <Switch
+                                checked={Boolean(currentEditingComp.UseCustomVoltage)}
+                                onChange={(e) => handleUpdateEditingComp('UseCustomVoltage', e.target.checked)}
+                                color="primary"
+                              />
+                            }
+                            label={intl.get('COMP_USE_CUSTOM_VOLTAGE') || 'Use custom voltage'}
+                          />
+                          {currentEditingComp.UseCustomVoltage && (
+                            <TextField
+                              label={intl.get('COMP_SUPPLY_VOLTAGE') || 'Supply Voltage (V)'}
+                              type="number"
+                              size="small"
+                              value={currentEditingComp.SupplyVoltage}
+                              inputProps={{ min: '100', step: '10' }}
+                              onChange={(e) => handleUpdateEditingComp('SupplyVoltage', Number(e.target.value) || 400)}
+                            />
+                          )}
+                        </div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: '6px' }}>
                           <span style={{ fontWeight: '800', fontSize: '12px', color: '#00ac86', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                             {intl.get('COMP_VFD_PRESETS') || 'Variable Frequency Drive Presets'}
@@ -2907,37 +3276,41 @@ export default function CompressorAnalyze() {
                         </div>
 
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
-                          <FormControl fullWidth size="small">
-                            <InputLabel>{intl.get('COMP_MOTOR_POWER_KW') || 'Motor Power (kW)'}</InputLabel>
-                            <Select
-                              value={currentEditingComp.VFMotorPower}
-                              label={intl.get('COMP_MOTOR_POWER_KW') || 'Motor Power (kW)'}
-                              onChange={(e) => handleUpdateEditingComp('VFMotorPower', e.target.value)}
-                            >
-                              {[22, 30, 37, 45, 55, 75, 90, 110, 132, 160, 200, 250].map((val) => (
-                                <MenuItem key={val} value={val}>{val} kW</MenuItem>
-                              ))}
-                            </Select>
-                          </FormControl>
-                          <FormControl fullWidth size="small">
-                            <InputLabel>{intl.get('COMP_SYSTEM_PRESSURE_BAR') || 'System Pressure (bar)'}</InputLabel>
-                            <Select
-                              value={currentEditingComp.VFSystemPressure}
-                              label={intl.get('COMP_SYSTEM_PRESSURE_BAR') || 'System Pressure (bar)'}
-                              onChange={(e) => handleUpdateEditingComp('VFSystemPressure', e.target.value)}
-                            >
-                              {[7.5, 10, 13].map((val) => (
-                                <MenuItem key={val} value={val}>{val} bar</MenuItem>
-                              ))}
-                            </Select>
-                          </FormControl>
+                          <TextField
+                            label={intl.get('COMP_MOTOR_POWER_KW') || 'Motor Power (kW)'}
+                            type="number"
+                            size="small"
+                            value={currentEditingComp.VFMotorPower}
+                            inputProps={{ min: '0.1', step: '0.5', list: 'vf-motor-powers' }}
+                            onChange={(e) => handleUpdateEditingComp('VFMotorPower', Number(e.target.value) || 0)}
+                            helperText="7.5, 11, 15, 22, 30, 55, 75, 110, 160, 250, 315, 400"
+                          />
+                          <datalist id="vf-motor-powers">
+                            {[7.5, 11, 15, 18.5, 22, 30, 37, 45, 55, 75, 90, 110, 132, 160, 200, 250, 315, 355, 400].map((v) => (
+                              <option key={v} value={v} />
+                            ))}
+                          </datalist>
+                          <TextField
+                            label={intl.get('COMP_SYSTEM_PRESSURE_BAR') || 'System Pressure (bar)'}
+                            type="number"
+                            size="small"
+                            value={currentEditingComp.VFSystemPressure}
+                            inputProps={{ min: '0.1', step: '0.1', list: 'vf-system-pressures' }}
+                            onChange={(e) => handleUpdateEditingComp('VFSystemPressure', Number(e.target.value) || 0)}
+                            helperText="5.5, 6, 7, 7.5, 8, 8.5, 10, 13"
+                          />
+                          <datalist id="vf-system-pressures">
+                            {[5.5, 6, 7, 7.5, 8, 8.5, 10, 13].map((v) => (
+                              <option key={v} value={v} />
+                            ))}
+                          </datalist>
                           <TextField
                             label={intl.get('COMP_VF_COS_PHI') || 'VFD Cos Phi'}
                             type="number"
                             size="small"
                             inputProps={{ step: '0.01', min: '0.1', max: '1' }}
                             value={currentEditingComp.VFCosPhi}
-                            onChange={(e) => handleUpdateEditingComp('VFCosPhi', parseFloat(e.target.value) || 0.9)}
+                            onChange={(e) => handleUpdateEditingComp('VFCosPhi', parseFloat(e.target.value) || 0.96)}
                           />
                         </div>
 
@@ -2982,39 +3355,78 @@ export default function CompressorAnalyze() {
                           </div>
 
                           <div className="vf-curve-grid">
-                            <TextField
-                              label={intl.get('COMP_VF_AIR_MIN') || 'Min Flow (m³/min)'}
-                              type="number"
-                              size="small"
-                              inputProps={{ step: '0.05', min: '0.01' }}
-                              value={currentEditingComp.VFAirDeliveryMin}
-                              onChange={(e) => handleUpdateVFCurvePoint('VFAirDeliveryMin', parseFloat(e.target.value) || 0)}
-                            />
-                            <TextField
-                              label={intl.get('COMP_VF_AIR_P2') || 'P2 Flow (m³/min)'}
-                              type="number"
-                              size="small"
-                              inputProps={{ step: '0.05', min: '0.01' }}
-                              value={currentEditingComp.VFAirDeliveryP2}
-                              onChange={(e) => handleUpdateVFCurvePoint('VFAirDeliveryP2', parseFloat(e.target.value) || 0)}
-                            />
-                            <TextField
-                              label={intl.get('COMP_VF_AIR_P3') || 'P3 Flow (m³/min)'}
-                              type="number"
-                              size="small"
-                              inputProps={{ step: '0.05', min: '0.01' }}
-                              value={currentEditingComp.VFAirDeliveryP3}
-                              onChange={(e) => handleUpdateVFCurvePoint('VFAirDeliveryP3', parseFloat(e.target.value) || 0)}
-                            />
-                            <TextField
-                              label={intl.get('COMP_VF_AIR_MAX') || 'Max Flow (m³/min)'}
-                              type="number"
-                              size="small"
-                              inputProps={{ step: '0.05', min: '0.01' }}
-                              value={currentEditingComp.VFAirDeliveryMax}
-                              onChange={(e) => handleUpdateVFCurvePoint('VFAirDeliveryMax', parseFloat(e.target.value) || 0)}
-                            />
+                            {[
+                              { key: 'VFAirDeliveryMin', loc: 'COMP_VF_AIR_MIN', fallback: 'Min Flow' },
+                              { key: 'VFAirDeliveryP2', loc: 'COMP_VF_AIR_P2', fallback: 'P2 Flow' },
+                              { key: 'VFAirDeliveryP3', loc: 'COMP_VF_AIR_P3', fallback: 'P3 Flow' },
+                              { key: 'VFAirDeliveryMax', loc: 'COMP_VF_AIR_MAX', fallback: 'Max Flow' },
+                            ].map(({ key, loc, fallback }) => {
+                              const baseLabel = (intl.get(loc) || fallback).replace(/\s*\([^)]*\)\s*$/, '');
+                              return (
+                                <TextField
+                                  key={key}
+                                  label={`${baseLabel} (${airDeliveryUnit})`}
+                                  type="number"
+                                  size="small"
+                                  inputProps={{ step: '0.05', min: '0.01' }}
+                                  value={round2(convertFlowRate(currentEditingComp[key], 'm\u00B3/min', airDeliveryUnit))}
+                                  onChange={(e) => handleUpdateVFCurvePoint(key, parseFloat(e.target.value) || 0)}
+                                />
+                              );
+                            })}
                           </div>
+
+                          {/* Live 4-point kW vs. Flow curve preview */}
+                          {(() => {
+                            const pts = [
+                              { name: 'Min', p: Number(currentEditingComp.VFPowerMin) || 0, f: convertFlowRate(Number(currentEditingComp.VFAirDeliveryMin) || 0, 'm\u00B3/min', airDeliveryUnit) },
+                              { name: 'P2', p: Number(currentEditingComp.VFPowerP2) || 0, f: convertFlowRate(Number(currentEditingComp.VFAirDeliveryP2) || 0, 'm\u00B3/min', airDeliveryUnit) },
+                              { name: 'P3', p: Number(currentEditingComp.VFPowerP3) || 0, f: convertFlowRate(Number(currentEditingComp.VFAirDeliveryP3) || 0, 'm\u00B3/min', airDeliveryUnit) },
+                              { name: 'Max', p: Number(currentEditingComp.VFPowerMax) || 0, f: convertFlowRate(Number(currentEditingComp.VFAirDeliveryMax) || 0, 'm\u00B3/min', airDeliveryUnit) },
+                            ];
+                            const maxP = Math.max(1, ...pts.map((pt) => pt.p));
+                            const maxF = Math.max(1, ...pts.map((pt) => pt.f));
+                            const w = 280;
+                            const h = 104;
+                            const m = { top: 14, right: 16, bottom: 22, left: 38 };
+                            const pw = w - m.left - m.right;
+                            const ph = h - m.top - m.bottom;
+                            const sx = (p) => m.left + (p / (maxP * 1.1)) * pw;
+                            const sy = (f) => m.top + ph - (f / (maxF * 1.15)) * ph;
+                            const strokeColor = currentVFCheck.valid ? '#00ac86' : '#ef4444';
+                            const poly = pts.map((pt) => `${sx(pt.p).toFixed(1)},${sy(pt.f).toFixed(1)}`).join(' ');
+                            return (
+                              <div style={{ display: 'flex', justifyContent: 'center', paddingTop: '4px' }}>
+                                <svg
+                                  className="vf-curve-preview-svg"
+                                  viewBox={`0 0 ${w} ${h}`}
+                                  width={w}
+                                  height={h}
+                                  style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '6px' }}
+                                >
+                                  <line x1={m.left} y1={m.top} x2={m.left} y2={m.top + ph} stroke="#94a3b8" strokeWidth={1} />
+                                  <line x1={m.left} y1={m.top + ph} x2={m.left + pw} y2={m.top + ph} stroke="#94a3b8" strokeWidth={1} />
+                                  <text x={m.left - 4} y={m.top + 6} textAnchor="end" fontSize="9" fill="#64748b" fontFamily="ui-monospace, monospace">
+                                    {airDeliveryUnit}
+                                  </text>
+                                  <text x={m.left + pw} y={h - 5} textAnchor="end" fontSize="9" fill="#64748b" fontFamily="ui-monospace, monospace">
+                                    Power (kW)
+                                  </text>
+                                  <polyline fill="none" stroke={strokeColor} strokeWidth={2} points={poly} />
+                                  {pts.map((pt) => (
+                                    <g key={pt.name}>
+                                      <circle cx={sx(pt.p)} cy={sy(pt.f)} r={3.5} fill={strokeColor} stroke="#ffffff" strokeWidth={1.2}>
+                                        <title>{`${pt.name}: ${pt.p} kW → ${round2(pt.f)} ${airDeliveryUnit}`}</title>
+                                      </circle>
+                                      <text x={sx(pt.p)} y={sy(pt.f) - 6} textAnchor="middle" fontSize="8.5" fontWeight="700" fill="#334155">
+                                        {pt.name}
+                                      </text>
+                                    </g>
+                                  ))}
+                                </svg>
+                              </div>
+                            );
+                          })()}
 
                           {!currentVFCheck.valid && (
                             <div className="vf-validation-warn">

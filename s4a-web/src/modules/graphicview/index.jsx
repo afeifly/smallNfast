@@ -20,16 +20,11 @@ import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
 import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import intl from "react-intl-universal";
 import DeleteIcon from '@mui/icons-material/Delete';
-import InsightsIcon from '@mui/icons-material/Insights';
 
 import ChannelList from '../channel/ChannelList';
 import LineChart from './LineChart';
 import HeaderLegend from './HeaderLegend';
 import YAxisSetting from './YAxisSetting';
-import AnalyzeToolbar from './AnalyzeToolbar';
-import LeakageBaselineOverlay from './LeakageBaselineOverlay';
-import AnalyzeChartCanvas from './AnalyzeChartCanvas';
-import AnalysisStore from '../../analysis/AnalysisStore.js';
 import { SystemEvent } from '../../util/SystemConstant';
 import ChartController from './ChartController';
 import ChannelSetting from '../channel/ChannelSetting';
@@ -65,19 +60,6 @@ class GraphicView extends Component {
       shareMenuAnchorEl: null,
       canMovePrev: false,
       canMoveNext: false,
-      // Phase 4: Opt-in Analyze Overlay state (hidden & inert until user runs analysis)
-      hasAnalysis: false,
-      analysisState: null,
-      analyzeOverlayOpen: false,
-      analyzeToolbarLayout: 'inline', // 'inline' | 'horizontal' | 'sidebar'
-      analyzeViewMode: 'raw', // 'raw' | 'stack' | 'sorted' | 'compare'
-      showAsFlow: false,
-      showLeakageLine: false,
-      compareMode: 'daily',
-      compareChannelId: null,
-      analyzeChannels: [],
-      analyzeTimeStartMs: null,
-      analyzeTimeStopMs: null,
     }
 
     this.chartController = new ChartController();
@@ -156,44 +138,16 @@ class GraphicView extends Component {
                 </Tooltip>
               )}
 
-              {/* Inline Analyze Control Group inside window-title-right-area */}
-              {!isMonitorMode() && this.state.hasAnalysis && this.state.analyzeOverlayOpen && this.state.analyzeToolbarLayout === 'inline' && this.renderAnalyzeToolbar()}
-
-              {/* Analyze Overlay Toggle (ONLY visible in File Analyze mode when file has saved analysis) */}
-              {!isMonitorMode() && this.state.hasAnalysis && (
-                <Tooltip title={
-                  this.state.analyzeOverlayOpen
-                    ? (intl.get('GV_EXIT_ANALYZE_VIEW') || 'Return to Pure Graphic View')
-                    : (intl.get('GV_OPEN_ANALYZE_VIEW') || 'Show Analysis Overlay')
-                }>
-                  <div>
-                    <IconButton
-                      aria-label="toggle analyze overlay"
-                      className={`gv-analyze-toggle-btn ${this.state.analyzeOverlayOpen ? 'active' : ''}`}
-                      onClick={this.toggleAnalyzeOverlay}
-                      style={buttonStyle}
-                      disabled={noLoggingChannels}
-                      disableRipple
-                    >
-                      <InsightsIcon style={iconStyle} />
-                      {!this.state.analyzeOverlayOpen && <span className="gv-analyze-toggle-dot" />}
-                    </IconButton>
-                  </div>
-                </Tooltip>
-              )}
-
-              {/* Channel list button (hidden in specialized Analyze Canvas modes where its own legend/selector applies) */}
-              {!(!isMonitorMode() && this.state.hasAnalysis && this.state.analyzeOverlayOpen && (this.state.analyzeViewMode !== 'raw' || this.state.showAsFlow)) && (
-                <Tooltip title={intl.get('CHANNEL')}>
-                  <div>
-                    <IconButton onClick={() => this.switchChannelList()} style={buttonStyle}
-                      disabled={noLoggingChannels}
-                      disableRipple>
-                      <ListAltIcon style={iconStyle} />
-                    </IconButton>
-                  </div>
-                </Tooltip>
-              )}
+              {/* Channel list button */}
+              <Tooltip title={intl.get('CHANNEL')}>
+                <div>
+                  <IconButton onClick={() => this.switchChannelList()} style={buttonStyle}
+                    disabled={noLoggingChannels}
+                    disableRipple>
+                    <ListAltIcon style={iconStyle} />
+                  </IconButton>
+                </div>
+              </Tooltip>
 
               {/* Time period button */}
               <Tooltip title={intl.get('TIME_PERIOD')}>
@@ -223,66 +177,10 @@ class GraphicView extends Component {
 
           </div>
 
-          {(() => {
-            const {
-              hasAnalysis,
-              analysisState,
-              analyzeOverlayOpen,
-              analyzeToolbarLayout,
-              analyzeViewMode,
-              showAsFlow,
-              showLeakageLine,
-              compareMode,
-              compareChannelId,
-              analyzeChannels,
-            } = this.state;
-
-            const isAnalyzeActive = !isMonitorMode() && hasAnalysis && analyzeOverlayOpen;
-            const useAnalyzeCanvas = isAnalyzeActive && (analyzeViewMode !== 'raw' || showAsFlow);
-            const canvasMode = analyzeViewMode === 'raw' && showAsFlow ? 'raw-flow' : analyzeViewMode;
-            const flowUnit = analysisState?.airDeliveryUnit || 'm\u00B3/h';
-            const leakThreshold = analysisState?.leakThreshold ?? 0;
-            const hasElectricalCompressors = Boolean(analysisState?.compressors && analysisState.compressors.length > 0);
-
-            const leakageOverlayNode = (isAnalyzeActive && !useAnalyzeCanvas && showLeakageLine)
-              ? (
-                <LeakageBaselineOverlay
-                  chartController={this.chartController}
-                  leakThreshold={leakThreshold}
-                  flowUnit={flowUnit}
-                  onChangeLeakThreshold={this.handleLeakThresholdDrag}
-                />
-              )
-              : null;
-
-            return (
-              <div className={`gv-analyze-workspace layout-${analyzeToolbarLayout}`}>
-                {isAnalyzeActive && analyzeToolbarLayout !== 'inline' && this.renderAnalyzeToolbar()}
-                <div className="gv-analyze-chart-slot">
-                  <LineChart
-                    ref={this.lineChartRef}
-                    chartController={this.chartController}
-                    svgOverlay={leakageOverlayNode}
-                  />
-                  {useAnalyzeCanvas && (
-                    <AnalyzeChartCanvas
-                      mode={canvasMode}
-                      analysisState={analysisState}
-                      channels={analyzeChannels}
-                      showAsFlow={showAsFlow}
-                      showLeakageLine={showLeakageLine}
-                      leakThreshold={leakThreshold}
-                      onChangeLeakThreshold={this.handleLeakThresholdDrag}
-                      compareMode={compareMode}
-                      compareChannelId={compareChannelId}
-                      startTimeMs={this.state.analyzeTimeStartMs}
-                      stopTimeMs={this.state.analyzeTimeStopMs}
-                    />
-                  )}
-                </div>
-              </div>
-            );
-          })()}
+          <LineChart
+            ref={this.lineChartRef}
+            chartController={this.chartController}
+          />
           <Loading ref={this.loadingRef} />
           <YAxisSetting ref={this.ySettingRef} />
           <ChannelSetting ref={this.channelSettingRef} />
@@ -386,11 +284,6 @@ class GraphicView extends Component {
         console.log('[GraphicView] File loaded — refreshing with correct time range...');
         this._applyCsdTimeRange();
         this.getData();
-        if (!isMonitorMode()) {
-          this.setState({ analyzeChannels: [], analyzeOverlayOpen: false }, () => {
-            this.syncAnalysisStateFromStore(false);
-          });
-        }
       });
     }
 
@@ -476,15 +369,8 @@ class GraphicView extends Component {
         this.channelSettingRef.current.handleClickOpen(channel);
       });
     d3.select('#line-chart')
-      .on('changeTimePeriod.paging', this.handleTimePeriodSynced)
+      .on('changeTimePeriod.paging', this.checkPagingState)
       .on('updateScaleActions.paging', this.checkPagingState);
-
-    if (!isMonitorMode()) {
-      this.syncAnalysisStateFromStore(true);
-      this.analysisStoreUnsubscribe = AnalysisStore.subscribe(() => {
-        this.syncAnalysisStateFromStore(false);
-      });
-    }
   }
 
   componentWillUnmount() {
@@ -497,233 +383,7 @@ class GraphicView extends Component {
     if (this.fileLoadedUnsubscribe) {
       this.fileLoadedUnsubscribe();
     }
-    if (this.analysisStoreUnsubscribe) {
-      this.analysisStoreUnsubscribe();
-    }
   }
-
-  getActiveFileKey = () => {
-    return (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
-  };
-
-  renderAnalyzeToolbar = () => {
-    const {
-      analysisState,
-      analyzeToolbarLayout,
-      analyzeViewMode,
-      showAsFlow,
-      showLeakageLine,
-      compareMode,
-      compareChannelId,
-      analyzeChannels,
-    } = this.state;
-
-    const flowUnit = analysisState?.airDeliveryUnit || 'm\u00B3/h';
-    const leakThreshold = analysisState?.leakThreshold ?? 0;
-    const hasElectricalCompressors = Boolean(analysisState?.compressors && analysisState.compressors.length > 0);
-
-    return (
-      <AnalyzeToolbar
-        layout={analyzeToolbarLayout}
-        viewMode={analyzeViewMode}
-        onChangeViewMode={this.handleChangeAnalyzeViewMode}
-        showAsFlow={showAsFlow}
-        onToggleShowAsFlow={this.handleToggleShowAsFlow}
-        showLeakageLine={showLeakageLine}
-        onToggleLeakageLine={this.handleToggleLeakageLine}
-        leakThreshold={leakThreshold}
-        flowUnit={flowUnit}
-        compareMode={compareMode}
-        onChangeCompareMode={(m) => this.setState({ compareMode: m })}
-        compareChannelId={compareChannelId}
-        availableChannels={analyzeChannels.map((ch) => ({
-          id: ch.channel_id,
-          name: ch.full_channel_name || ch.logic_channel_description || `Channel ${ch.channel_id}`,
-          unit: ch.unit_in_ascii || '',
-        }))}
-        onChangeCompareChannel={(id) => this.setState({ compareChannelId: id })}
-        hasElectricalCompressors={hasElectricalCompressors}
-        onClearAnalysis={this.handleClearAnalysis}
-      />
-    );
-  };
-
-  syncAnalysisStateFromStore = (checkPendingAction = false) => {
-    const fileKey = this.getActiveFileKey();
-    const has = Boolean(fileKey) && AnalysisStore.hasAnalysis(fileKey);
-    const saved = has ? AnalysisStore.getAnalysisState(fileKey) : null;
-
-    const nextPatch = {
-      hasAnalysis: has,
-      analysisState: saved,
-    };
-
-    if (!has) {
-      nextPatch.analyzeOverlayOpen = false;
-      nextPatch.analyzeViewMode = 'raw';
-      nextPatch.showAsFlow = false;
-      nextPatch.showLeakageLine = false;
-    } else if (checkPendingAction) {
-      const pending = AnalysisStore.consumePendingGraphicAction();
-      if (pending && pending.openAnalyze) {
-        nextPatch.analyzeOverlayOpen = true;
-        nextPatch.analyzeViewMode = pending.viewMode || 'raw';
-        nextPatch.showLeakageLine = Boolean(pending.openLeakage);
-      }
-    }
-
-    this.setState(nextPatch, () => {
-      if (has && this.state.analyzeChannels.length === 0) {
-        this.loadAnalyzeChannelsMeta();
-      }
-      if (nextPatch.analyzeOverlayOpen) {
-        this.scheduleLineChartRelayout();
-      }
-    });
-  };
-
-  loadAnalyzeChannelsMeta = () => {
-    if (!TestAPI.getChannels) return;
-    TestAPI.getChannels((res) => {
-      const chs = res ? res.logging_chs || [] : [];
-      const firstSelected = this.chartController?.selectedChannels?.[0]?.id ?? null;
-      this.setState((prev) => ({
-        analyzeChannels: chs,
-        compareChannelId: prev.compareChannelId ?? firstSelected ?? (chs[0] ? chs[0].channel_id : null),
-      }));
-    });
-  };
-
-  scheduleLineChartRelayout = () => {
-    setTimeout(() => {
-      if (this.lineChartRef.current) {
-        this.lineChartRef.current.updateHeight();
-        const listWidth = $('.channel-list').width() || 280;
-        const chartWidth = $('#graphic-view-wrapper').width() - (this.channelListVisible ? listWidth : 0);
-        if (chartWidth > 0) {
-          this.lineChartRef.current.setWidth(chartWidth);
-        }
-        if (this.chartController?.selectedChannels?.length > 0) {
-          this.lineChartRef.current.updateYAxis();
-          if (this.lineChartRef.current.SplineGroupRef?.current) {
-            this.lineChartRef.current.SplineGroupRef.current.drawAll();
-          }
-        }
-      }
-    }, 40);
-  };
-
-  toggleAnalyzeOverlay = () => {
-    const firstSelected = this.chartController?.selectedChannels?.[0]?.id ?? null;
-    this.setState((prev) => {
-      const nextOpen = !prev.analyzeOverlayOpen;
-      if (nextOpen && prev.analyzeChannels.length === 0) {
-        this.loadAnalyzeChannelsMeta();
-      }
-      return {
-        analyzeOverlayOpen: nextOpen,
-        compareChannelId: nextOpen ? (firstSelected ?? prev.compareChannelId) : prev.compareChannelId,
-        ...(nextOpen ? {} : { analyzeViewMode: 'raw', showAsFlow: false, showLeakageLine: false }),
-      };
-    }, this.scheduleLineChartRelayout);
-  };
-
-  handleTimePeriodSynced = () => {
-    this.checkPagingState();
-    const tp = this.chartController?.timePeriod;
-    if (tp && tp.start && tp.end) {
-      const startMs = new Date(tp.start).getTime();
-      const stopMs = new Date(tp.end).getTime();
-      if (Number.isFinite(startMs) && Number.isFinite(stopMs) && stopMs > startMs) {
-        this.setState({ analyzeTimeStartMs: startMs, analyzeTimeStopMs: stopMs });
-      }
-    }
-  };
-
-  closeChannelListIfOpen = () => {
-    if (this.channelListVisible) {
-      this.channelListVisible = false;
-      this.setPosition(0);
-    }
-  };
-
-  handleChangeAnalyzeViewMode = (mode) => {
-    const enteringCanvas = mode !== 'raw' || this.state.showAsFlow;
-    if (enteringCanvas) this.closeChannelListIfOpen();
-    this.setState({ analyzeViewMode: mode }, () => {
-      if (mode === 'raw' && !this.state.showAsFlow) {
-        this.scheduleLineChartRelayout();
-      }
-    });
-  };
-
-  handleToggleShowAsFlow = () => {
-    const comps = this.state.analysisState?.compressors || [];
-    if (!this.state.showAsFlow && comps.length === 0) {
-      if (window.showAppNotification) {
-        window.showAppNotification(
-          intl.get('GV_SHOW_AS_FLOW') || 'A/kW → Flow',
-          intl.get('GV_NO_COMP_FOR_FLOW_TIP') || 'Configure compressor channels in the Analyze tab first.',
-          'warning'
-        );
-      }
-      return;
-    }
-    const nextShowAsFlow = !this.state.showAsFlow;
-    if (nextShowAsFlow) this.closeChannelListIfOpen();
-    this.setState({ showAsFlow: nextShowAsFlow }, () => {
-      if (this.state.analyzeViewMode === 'raw' && !nextShowAsFlow) {
-        this.scheduleLineChartRelayout();
-      }
-    });
-  };
-
-  handleToggleLeakageLine = () => {
-    this.setState((prev) => ({ showLeakageLine: !prev.showLeakageLine }));
-  };
-
-  handleLeakThresholdDrag = (newVal) => {
-    const fileKey = this.getActiveFileKey();
-    if (!fileKey) return;
-    AnalysisStore.setLeakThreshold(fileKey, newVal);
-  };
-
-  handleClearAnalysis = async () => {
-    const fileKey = this.getActiveFileKey();
-    if (!fileKey) return;
-
-    let confirmed = true;
-    if (typeof window !== 'undefined' && typeof window.showConfirmDialog === 'function') {
-      confirmed = await window.showConfirmDialog(
-        intl.get('GV_CLEAR_ANALYZE_CONFIRM_TITLE') || 'Clear Analysis Settings',
-        intl.get('GV_CLEAR_ANALYZE_CONFIRM_MSG') || 'Clear saved compressor configurations and leakage baseline for this file and return to pure Graphic View?',
-        {
-          confirmText: intl.get('GV_CLEAR_ANALYZE') || 'Clear Settings',
-          cancelText: intl.get('CANCEL') || 'Cancel',
-          type: 'warning',
-        }
-      );
-    }
-    if (!confirmed) return;
-
-    AnalysisStore.clearAnalysisState(fileKey);
-    this.setState({
-      hasAnalysis: false,
-      analysisState: null,
-      analyzeOverlayOpen: false,
-      analyzeViewMode: 'raw',
-      showAsFlow: false,
-      showLeakageLine: false,
-    }, this.scheduleLineChartRelayout);
-
-    if (window.showAppNotification) {
-      window.showAppNotification(
-        intl.get('GV_CLEAR_ANALYZE_DONE_TITLE') || 'Analysis Cleared',
-        intl.get('GV_CLEAR_ANALYZE_DONE_MSG') || 'Returned to pure Graphic View.',
-        'info'
-      );
-    }
-  };
 
   handleRemoveRecentFile = async (file, e) => {
     if (e) e.stopPropagation();

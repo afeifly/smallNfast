@@ -15,86 +15,132 @@ import markdown
 import logging
 import base64
 import html
+from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 import httpx
 import ziamath as zm
-import ziafont as zf
 from ziafont.fonttypes import BBox as _ZiaBBox
 from ziamath.mathfont import MathFont as _ZiaMathFont
+from fontTools.ttLib import TTFont as _FTFont, TTCollection as _FTCollection
+from fontTools.pens.svgPathPen import SVGPathPen as _SVGPathPen
+from fontTools.pens.transformPen import TransformPen as _TransformPen
+from fontTools.pens.boundsPen import BoundsPen as _BoundsPen
 zm.config.svg2 = False  # Emit direct <path> elements so WeasyPrint renders cleanly without <symbol> artifacts or duplicate IDs
 
-_CJK_MATH_FONT = None
-_CJK_MATH_FONT_INITIALIZED = False
+_CJK_FT_DATA = None
+_CJK_FT_INITIALIZED = False
 
 
-class _ScaledFallbackGlyph:
-    """Wraps a CJK fallback glyph so its advance/bbox match MathFont's unitsPerEm."""
+class _FontToolsGlyph:
+    """
+    ziamath-compatible glyph backed by fontTools.
+    Supports TTF, OTF, TTC collections, and CID-keyed CFF fonts (such as Ubuntu's
+    NotoSansCJK-Regular.ttc), which ziafont cannot load natively.
+    """
 
-    def __init__(self, glyph, scale: float):
-        self._g = glyph
-        self._scale = scale
-        b = glyph.bbox
-        self.bbox = _ZiaBBox(
-            xmin=b.xmin * scale,
-            xmax=b.xmax * scale,
-            ymin=b.ymin * scale,
-            ymax=b.ymax * scale,
-        )
+    def __init__(self, glyph_name: str, math_font, ft_data: dict):
+        self._gname = glyph_name
+        self.font = math_font
+        self._glyph_set = ft_data["glyph_set"]
+        self._ft_upm = ft_data["upm"]
+        math_upm = math_font.info.layout.unitsperem
+        scale_to_math = math_upm / self._ft_upm
+
+        adv, _ = ft_data["hmtx"].get(glyph_name, (self._ft_upm, 0))
+        self._advance = adv * scale_to_math
+
+        bp = _BoundsPen(self._glyph_set)
+        self._glyph_set[glyph_name].draw(bp)
+        if bp.bounds:
+            x0, y0, x1, y1 = bp.bounds
+            self.bbox = _ZiaBBox(
+                xmin=x0 * scale_to_math,
+                xmax=x1 * scale_to_math,
+                ymin=y0 * scale_to_math,
+                ymax=y1 * scale_to_math,
+            )
+        else:
+            self.bbox = _ZiaBBox(0, self._advance, 0, math_upm * 0.8)
+
+        self.path = SimpleNamespace(bbox=self.bbox)
+        self.index = 1
+        self.id = f"ft_{glyph_name}"
 
     def advance(self, nextchr=None):
-        return self._g.advance() * self._scale
+        return self._advance
 
-    def __getattr__(self, name):
-        return getattr(self._g, name)
+    def place(self, x: float, y: float, point_size: float):
+        scale = point_size / self._ft_upm
+        pen = _SVGPathPen(self._glyph_set)
+        tpen = _TransformPen(pen, (scale, 0, 0, -scale, x, y))
+        self._glyph_set[self._gname].draw(tpen)
+        d = pen.getCommands()
+        if not d:
+            return None
+        return ET.Element("path", {"d": d})
 
 
-def _get_cjk_math_font():
-    """Lazily load a TTF/OTF CJK font for ziamath fallback (extracting from TTC if needed)."""
-    global _CJK_MATH_FONT, _CJK_MATH_FONT_INITIALIZED
-    if _CJK_MATH_FONT_INITIALIZED:
-        return _CJK_MATH_FONT
-    _CJK_MATH_FONT_INITIALIZED = True
+def _pick_ttc_cjk_face(ttc: _FTCollection):
+    """Prefer the Simplified Chinese (SC) face in a CJK TTC collection, else face 0."""
+    for f in ttc.fonts:
+        try:
+            name_table = f["name"]
+            for rec in name_table.names:
+                s = rec.toUnicode()
+                if "SC" in s or "Simplified" in s:
+                    return f
+        except Exception:
+            continue
+    return ttc.fonts[0] if ttc.fonts else None
 
-    direct_candidates = [
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/Library/Fonts/Arial Unicode.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
-        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.otf",
-        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
-        "/usr/share/fonts/truetype/arphic/uming.ttf",
-    ]
-    for path in direct_candidates:
-        if os.path.exists(path):
-            try:
-                _CJK_MATH_FONT = zf.Font(path)
-                return _CJK_MATH_FONT
-            except Exception:
-                continue
 
-    # On Linux/Docker, Noto CJK is often packaged as a .ttc collection;
-    # extract face 0 once into /tmp so ziafont can read its glyf/CFF tables.
-    ttc_candidates = [
+def _get_cjk_ft_data():
+    """Lazily load a CJK font via fontTools (supports TTF, OTF, TTC, and CID-keyed CFF)."""
+    global _CJK_FT_DATA, _CJK_FT_INITIALIZED
+    if _CJK_FT_INITIALIZED:
+        return _CJK_FT_DATA
+    _CJK_FT_INITIALIZED = True
+
+    candidates = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
     ]
-    for path in ttc_candidates:
-        if os.path.exists(path):
-            try:
-                extracted = "/tmp/creatorcenter_cjk_math_fallback.otf"
-                if not os.path.exists(extracted):
-                    from fontTools.ttLib import TTCollection
-                    ttc = TTCollection(path)
-                    if ttc.fonts:
-                        ttc.fonts[0].save(extracted)
-                if os.path.exists(extracted):
-                    _CJK_MATH_FONT = zf.Font(extracted)
-                    return _CJK_MATH_FONT
-            except Exception as e:
-                print(f"Failed to load TTC CJK fallback font {path}: {e}", flush=True)
+
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            if path.lower().endswith(".ttc"):
+                ttc = _FTCollection(path)
+                ft_font = _pick_ttc_cjk_face(ttc)
+                if ft_font is None:
+                    continue
+            else:
+                ft_font = _FTFont(path)
+
+            cmap = ft_font.getBestCmap()
+            if not cmap:
                 continue
+            _CJK_FT_DATA = {
+                "font": ft_font,
+                "cmap": cmap,
+                "glyph_set": ft_font.getGlyphSet(),
+                "hmtx": ft_font["hmtx"].metrics,
+                "upm": ft_font["head"].unitsPerEm,
+            }
+            return _CJK_FT_DATA
+        except Exception as e:
+            print(f"Failed to load CJK fallback font {path}: {e}", flush=True)
+            continue
 
     return None
 
@@ -105,12 +151,11 @@ _ORIG_MATHFONT_GLYPH = _ZiaMathFont.glyph
 def _mathfont_glyph_with_cjk_fallback(self, char: str):
     idx = self.glyphindex(char)
     if idx == 0 and ord(char) > 127:
-        cjk_font = _get_cjk_math_font()
-        if cjk_font is not None:
-            cjk_idx = cjk_font.glyphindex(char)
-            if cjk_idx != 0:
-                scale = self.info.layout.unitsperem / cjk_font.info.layout.unitsperem
-                return _ScaledFallbackGlyph(cjk_font.glyph_fromid(cjk_idx), scale)
+        ft_data = _get_cjk_ft_data()
+        if ft_data is not None:
+            gname = ft_data["cmap"].get(ord(char))
+            if gname and gname in ft_data["glyph_set"]:
+                return _FontToolsGlyph(gname, self, ft_data)
     return _ORIG_MATHFONT_GLYPH(self, char)
 
 
@@ -356,8 +401,7 @@ def _get_font_css(target_lang: str = "en") -> str:
     css += face("DocMono", "normal", "normal", mono_regular)
     css += face("DocMono", "bold",   "normal", mono_bold)
     
-    needs_cjk = target_lang.lower().startswith(("zh", "ja", "ko"))
-    if cjk and needs_cjk:
+    if cjk:
         css += face("DocCJK", "normal", "normal", cjk)
 
     return css
@@ -880,7 +924,7 @@ def _restore_pdf_placeholders(html_str: str, block_replacements: dict, inline_re
 def markdown_to_pdf(md_text: str, output_path: str, target_lang: str = "en", job_id: str = None, orientation: str = "portrait") -> str:
     """Convert a Markdown string to a PDF file at output_path."""
     font_css = _get_font_css(target_lang)
-    needs_cjk = target_lang.lower().startswith(("zh", "ja", "ko"))
+    needs_cjk = True
 
     # Split on custom page-break markers
     parts = re.split(r"\n*---\s*newpage\s*---\n*", md_text)
@@ -909,7 +953,7 @@ def segments_to_pdf(segments, output_path: str, target_lang: str = "en", job_id:
     """Build a PDF from DOCX segments, including proper table cell rendering."""
 
     font_css = _get_font_css(target_lang)
-    needs_cjk = target_lang.lower().startswith(("zh", "ja", "ko"))
+    needs_cjk = True
 
     # ── Group segments into structural blocks ──────────────────────────────
     blocks = []

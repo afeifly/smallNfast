@@ -17,7 +17,104 @@ import base64
 import html
 import httpx
 import ziamath as zm
+import ziafont as zf
+from ziafont.fonttypes import BBox as _ZiaBBox
+from ziamath.mathfont import MathFont as _ZiaMathFont
 zm.config.svg2 = False  # Emit direct <path> elements so WeasyPrint renders cleanly without <symbol> artifacts or duplicate IDs
+
+_CJK_MATH_FONT = None
+_CJK_MATH_FONT_INITIALIZED = False
+
+
+class _ScaledFallbackGlyph:
+    """Wraps a CJK fallback glyph so its advance/bbox match MathFont's unitsPerEm."""
+
+    def __init__(self, glyph, scale: float):
+        self._g = glyph
+        self._scale = scale
+        b = glyph.bbox
+        self.bbox = _ZiaBBox(
+            xmin=b.xmin * scale,
+            xmax=b.xmax * scale,
+            ymin=b.ymin * scale,
+            ymax=b.ymax * scale,
+        )
+
+    def advance(self, nextchr=None):
+        return self._g.advance() * self._scale
+
+    def __getattr__(self, name):
+        return getattr(self._g, name)
+
+
+def _get_cjk_math_font():
+    """Lazily load a TTF/OTF CJK font for ziamath fallback (extracting from TTC if needed)."""
+    global _CJK_MATH_FONT, _CJK_MATH_FONT_INITIALIZED
+    if _CJK_MATH_FONT_INITIALIZED:
+        return _CJK_MATH_FONT
+    _CJK_MATH_FONT_INITIALIZED = True
+
+    direct_candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+        "/usr/share/fonts/truetype/arphic/uming.ttf",
+    ]
+    for path in direct_candidates:
+        if os.path.exists(path):
+            try:
+                _CJK_MATH_FONT = zf.Font(path)
+                return _CJK_MATH_FONT
+            except Exception:
+                continue
+
+    # On Linux/Docker, Noto CJK is often packaged as a .ttc collection;
+    # extract face 0 once into /tmp so ziafont can read its glyf/CFF tables.
+    ttc_candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ]
+    for path in ttc_candidates:
+        if os.path.exists(path):
+            try:
+                extracted = "/tmp/creatorcenter_cjk_math_fallback.otf"
+                if not os.path.exists(extracted):
+                    from fontTools.ttLib import TTCollection
+                    ttc = TTCollection(path)
+                    if ttc.fonts:
+                        ttc.fonts[0].save(extracted)
+                if os.path.exists(extracted):
+                    _CJK_MATH_FONT = zf.Font(extracted)
+                    return _CJK_MATH_FONT
+            except Exception as e:
+                print(f"Failed to load TTC CJK fallback font {path}: {e}", flush=True)
+                continue
+
+    return None
+
+
+_ORIG_MATHFONT_GLYPH = _ZiaMathFont.glyph
+
+
+def _mathfont_glyph_with_cjk_fallback(self, char: str):
+    idx = self.glyphindex(char)
+    if idx == 0 and ord(char) > 127:
+        cjk_font = _get_cjk_math_font()
+        if cjk_font is not None:
+            cjk_idx = cjk_font.glyphindex(char)
+            if cjk_idx != 0:
+                scale = self.info.layout.unitsperem / cjk_font.info.layout.unitsperem
+                return _ScaledFallbackGlyph(cjk_font.glyph_fromid(cjk_idx), scale)
+    return _ORIG_MATHFONT_GLYPH(self, char)
+
+
+_ZiaMathFont.glyph = _mathfont_glyph_with_cjk_fallback
 from pygments import highlight
 from pygments.lexers import get_lexer_by_name, TextLexer
 from pygments.formatters import HtmlFormatter

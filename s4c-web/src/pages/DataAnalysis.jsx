@@ -1,9 +1,12 @@
 import React from 'react';
 import iconAlertBig from '../assets/images/icon_alert_big.png';
 import { useLanguage } from '../context/LanguageContext';
+import { useTheme } from '../context/ThemeContext';
 
 const DataAnalysis = () => {
   const { t } = useLanguage();
+  const { isOemAC } = useTheme();
+  const s4aUrl = isOemAC ? 'https://s4a.atlascopco.com' : 'https://s4a.suto-portal.com';
   return (
     <div className="content-card" style={{ padding: '48px' }}>
       <div className="empty-state" style={{ maxWidth: '480px', margin: '0 auto', gap: '20px', textAlign: 'center' }}>
@@ -15,7 +18,7 @@ const DataAnalysis = () => {
           {t('Go to S4A-Web for Professional and Precise Data Analysis.')}
         </p>
         <a
-          href="https://s4a.suto-portal.com"
+          href={s4aUrl}
           target="_blank"
           rel="noopener noreferrer"
           style={{

@@ -9,8 +9,11 @@ const rootDir = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const version = pkg.version;
 const rawMode = process.argv[2] || process.env.VITE_BUILD_MODE || '';
-const mode = rawMode ? String(rawMode).toLowerCase() : '';
+const oem = (process.argv[3] || process.env.VITE_OEM || 'suto').toLowerCase();
+const isAtlas = oem === 'atlas' || oem === 'atlascopco';
+const mode = isAtlas ? 'basic' : (rawMode ? String(rawMode).toLowerCase() : '');
 const modeSuffix = mode ? `_${mode}` : '';
+const appPrefix = isAtlas ? 'atlas-app' : 's4a-app';
 
 const distDir = path.join(rootDir, 'dist-packages');
 if (!fs.existsSync(distDir)) {
@@ -27,7 +30,7 @@ if (fs.existsSync(dmgDir)) {
   const dmgs = fs.readdirSync(dmgDir).filter(f => f.endsWith('.dmg'));
   for (const dmg of dmgs) {
     const src = path.join(dmgDir, dmg);
-    const destName = `s4a-app_${version}${modeSuffix}.dmg`;
+    const destName = `${appPrefix}_${version}${modeSuffix}.dmg`;
     const dest = path.join(distDir, destName);
     fs.copyFileSync(src, dest);
     console.log(`[package-artifacts] macOS DMG -> ${destName}`);
@@ -53,7 +56,7 @@ function findApks(dir) {
 
 const apks = findApks(apkBaseDir);
 for (const apk of apks) {
-  const destName = `s4a-app_${version}${modeSuffix}.apk`;
+  const destName = `${appPrefix}_${version}${modeSuffix}.apk`;
   const dest = path.join(distDir, destName);
   fs.copyFileSync(apk, dest);
   console.log(`[package-artifacts] Android APK -> ${destName}`);
@@ -66,7 +69,7 @@ if (fs.existsSync(releaseDir)) {
   const exes = fs.readdirSync(releaseDir).filter(f => f.endsWith('.exe') && !f.includes('build') && !f.includes('installer') && !f.includes('setup'));
   for (const exe of exes) {
     const src = path.join(releaseDir, exe);
-    const destName = `s4a-app_${version}${modeSuffix}_x64.exe`;
+    const destName = `${appPrefix}_${version}${modeSuffix}_x64.exe`;
     const dest = path.join(distDir, destName);
     fs.copyFileSync(src, dest);
     console.log(`[package-artifacts] Windows EXE -> ${destName}`);

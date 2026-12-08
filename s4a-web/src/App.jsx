@@ -28,6 +28,7 @@ import { subscribeLive } from './util/liveDataSource';
 import './App.css';
 import { isDesktop, isMobile, isWeb, checkIsWeb, checkIsDesktopHost, checkIsLanBridge, getRuntimePlatform, resolveDeviceTypeName } from './util/platform';
 import { isMultiModeEnabled, isBasicMode, getBuildMode } from './util/buildMode';
+import { getBrandConfig, applyBrandTheme } from './util/brand';
 import * as liveRecorder from './util/liveRecorder';
 import { clearLiveSelection, setLiveSelection } from './util/liveSelection';
 
@@ -152,6 +153,11 @@ const getNotiColors = (type) => {
 };
 
 function App() {
+  const brand = getBrandConfig();
+  React.useEffect(() => {
+    applyBrandTheme(brand);
+  }, [brand.oem]);
+
   const [initDone, setInitDone] = React.useState(false);
   // appMode: null (welcome screen), 'analyze' (file analyze mode), or 'monitor' (device monitor mode)
   const [appMode, setAppMode] = React.useState(null);
@@ -466,8 +472,8 @@ function App() {
         if (nextEnabled) {
           window.showAppNotification(
             intl.get('WEB_SERVER_ENABLED_TITLE') || 'LAN Web Server Enabled (Port 9080)',
-            intl.get('WEB_SERVER_ENABLED_MSG', { url: updated?.primary_url || 'http://localhost:9080' }) ||
-              `Other PCs on your LAN can now access all S4A features at:\n${updated?.primary_url || 'http://localhost:9080'}`,
+            intl.get('WEB_SERVER_ENABLED_MSG', { brand: brand.appName, url: updated?.primary_url || 'http://localhost:9080' }) ||
+              `Other PCs on your LAN can now access all ${brand.appName} features at:\n${updated?.primary_url || 'http://localhost:9080'}`,
             'success'
           );
         } else {
@@ -1101,7 +1107,7 @@ function App() {
     const cache = getOnlineCache();
     const deviceName = resolveDeviceTypeName(cache?.sysInfo, deviceInfo)
       || deviceInfo?.device
-      || 'SUTO Device';
+      || `${brand.shortVendor} Device`;
     liveRecorder.start({
       deviceName,
       getChannels: () => getOnlineCache()?.channels || [],
@@ -1422,23 +1428,32 @@ function App() {
       <header className="app-header">
         <div className="header-left">
           {/* Logo */}
-          <svg className="header-logo" viewBox="0 0 24 24" width="28" height="28">
-            <path
-              fill="none"
-              stroke="url(#logo-grad)"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M3 17l6-6 4 4 8-8"
+          {brand.logoSrc ? (
+            <img
+              src={brand.logoSrc}
+              alt={brand.vendorName}
+              className="header-logo header-brand-logo"
+              style={{ height: `${brand.logoHeight}px` }}
             />
-            <defs>
-              <linearGradient id="logo-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#00ac86" />
-                <stop offset="100%" stopColor="#007d61" />
-              </linearGradient>
-            </defs>
-          </svg>
-          <span className="app-title">S4A</span>
+          ) : (
+            <svg className="header-logo" viewBox="0 0 24 24" width="28" height="28">
+              <path
+                fill="none"
+                stroke="url(#logo-grad)"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M3 17l6-6 4 4 8-8"
+              />
+              <defs>
+                <linearGradient id="logo-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#00ac86" />
+                  <stop offset="100%" stopColor="#007d61" />
+                </linearGradient>
+              </defs>
+            </svg>
+          )}
+          <span className="app-title">{brand.shortAppName}</span>
           {appMode && (
             <button
               className="header-home-btn"
@@ -1791,7 +1806,7 @@ function App() {
             )}
 
             {checkIsWeb() && !appMode && (
-              <Tooltip title={intl.get('ABOUT_S4A') || 'About S4A & Download App'}>
+              <Tooltip title={intl.get('ABOUT_S4A', { brand: brand.appName }) || `About ${brand.appName} & Download App`}>
                 <button
                   type="button"
                   className="try-desktop-link"
@@ -1803,12 +1818,12 @@ function App() {
             )}
 
             {/* Info Icon Button (Opens Dropdown Menu for Language, Diagnostic Logs & About) */}
-            <Tooltip title={intl.get('ABOUT_S4A') || 'System Information'}>
+            <Tooltip title={intl.get('ABOUT_S4A', { brand: brand.appName }) || 'System Information'}>
               <IconButton
                 className="header-icon-btn header-info-btn"
                 onClick={(e) => setInfoMenuAnchorEl(e.currentTarget)}
-                style={{ color: '#334155', padding: '6px' }}
-                aria-label={intl.get('ABOUT_S4A') || 'System Information'}
+                style={{ color: brand.headerText || '#334155', padding: '6px' }}
+                aria-label={intl.get('ABOUT_S4A', { brand: brand.appName }) || 'System Information'}
               >
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                   <circle cx="12" cy="12" r="10" />
@@ -2104,7 +2119,7 @@ function App() {
                 <span>{intl.get('SYSTEM_DIAGNOSTIC_LOGS') || 'System Diagnostic Logs'}</span>
               </MenuItem>
 
-              {/* 5. About S4A (Version & Multi-Platform) */}
+              {/* 5. About Brand (Version & Multi-Platform) */}
               <MenuItem
                 onClick={() => {
                   setInfoMenuAnchorEl(null);
@@ -2113,7 +2128,7 @@ function App() {
                 style={{ fontSize: '13px', fontWeight: 500, color: '#1e293b', gap: '10px', padding: '9px 16px' }}
               >
                 <span style={{ fontSize: '15px' }}>ℹ️</span>
-                <span>{intl.get('ABOUT_S4A') || 'About S4A'} (v{APP_VERSION})</span>
+                <span>{intl.get('ABOUT_S4A', { brand: brand.appName }) || `About ${brand.appName}`} (v{APP_VERSION})</span>
               </MenuItem>
             </Menu>
           </div>
@@ -2229,7 +2244,7 @@ function App() {
 
                 {/* Mode Card 2: Device connection */}
                 <div className="landing-mode-card">
-                  <span className="mode-card-badge badge-monitor">{intl.get('REALTIME_HARDWARE_BADGE') || 'Real-time SUTO Hardware'}</span>
+                  <span className="mode-card-badge badge-monitor">{intl.get('REALTIME_HARDWARE_BADGE', { vendor: brand.shortVendor }) || `Real-time ${brand.shortVendor} Hardware`}</span>
                   <div className="mode-icon-box mode-icon-monitor">
                     <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" strokeWidth="2">
                       <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
@@ -2912,8 +2927,8 @@ function App() {
             style={{ borderRadius: '8px', fontWeight: '700', color: '#64748b', borderColor: '#cbd5e1', textTransform: 'none' }}>
             {intl.get('APP_DISMISS') || 'Dismiss'}
           </Button>
-          <Button onClick={handleSaveRepairedCopy} variant="contained"
-            style={{ background: 'linear-gradient(135deg,#00ac86,#007d61)', color: '#fff', borderRadius: '8px', fontWeight: '800', textTransform: 'none' }}>
+          <Button onClick={handleSaveRepairedCopy} variant="contained" color="primary"
+            style={{ background: 'var(--brand-primary, linear-gradient(135deg,#00ac86,#007d61))', color: '#fff', borderRadius: 'var(--brand-btn-radius, 8px)', fontWeight: '800', textTransform: 'none' }}>
             {intl.get('APP_SAVE_REPAIRED_COPY') || 'Save Repaired Copy'}
           </Button>
         </DialogActions>
@@ -2981,7 +2996,7 @@ function App() {
             <span className={`status-dot ${appMode === 'monitor' || fileLoaded ? 'active' : ''}`}></span>
             <span className="status-text">
               {appMode === 'monitor'
-                ? (intl.get('APP_STATUS_MONITOR', { device: deviceInfo?.device || (intl.get('APP_LIVE_SUTO_SENSOR') || 'Live SUTO Sensor') }) || `Monitor: ${deviceInfo?.device || 'Live SUTO Sensor'}`)
+                ? (intl.get('APP_STATUS_MONITOR', { device: deviceInfo?.device || (intl.get('APP_LIVE_SUTO_SENSOR', { vendor: brand.shortVendor }) || `Live ${brand.shortVendor} Sensor`) }) || `Monitor: ${deviceInfo?.device || `Live ${brand.shortVendor} Sensor`}`)
                 : fileLoaded
                   ? (intl.get('APP_STATUS_DATA_LOADED') || 'Data Loaded')
                   : (intl.get('APP_STATUS_READY') || 'Ready')}

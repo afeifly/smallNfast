@@ -27,10 +27,10 @@
   padding-bottom: 0;
   padding-left: max(24px, env(safe-area-inset-left, 0px));
   padding-right: max(24px, env(safe-area-inset-right, 0px));
-  background-color: #ffe000; /* Company Signature Yellow */
+  background-color: var(--brand-header-bg, #ffe000); /* Company Signature Yellow (or OEM header) */
   box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
   z-index: 100;
-  border-bottom: 1px solid #ebd000;
+  border-bottom: 1px solid var(--brand-header-border, #ebd000);
   box-sizing: border-box;
 }
 
@@ -50,10 +50,21 @@
   transform: rotate(15deg) scale(1.1);
 }
 
+[data-oem="atlas"] .header-left:hover .header-logo {
+  transform: none;
+}
+
+.header-brand-logo {
+  height: 28px;
+  width: auto;
+  object-fit: contain;
+  display: block;
+}
+
 .app-title {
   font-size: 20px;
   font-weight: 800;
-  color: #0f172a; /* Dark Slate for perfect contrast on yellow */
+  color: var(--brand-header-text, #0f172a); /* Dark Slate for perfect contrast on yellow */
   letter-spacing: -0.025em;
 }
 
@@ -101,7 +112,7 @@
 }
 
 .tab-btn.active {
-  color: #00ac86; /* Company Active Teal/Mint */
+  color: var(--brand-primary, #00ac86); /* Company Active Teal/Mint */
   font-weight: 800;
   background: none !important;
   box-shadow: none !important;
@@ -114,7 +125,7 @@
   left: 16px;
   right: 16px;
   height: 4px;
-  background-color: #00ac86; /* Company Active Teal/Mint */
+  background-color: var(--brand-primary, #00ac86); /* Company Active Teal/Mint */
   border-radius: 4px 4px 0 0;
   opacity: 0;
   transform: scaleX(0.8);
@@ -213,13 +224,13 @@
 }
 
 .header-lang-btn.active {
-  background: #00ac86;
+  background: var(--brand-primary, #00ac86);
   color: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 172, 134, 0.35);
 }
 
 .try-desktop-icon {
-  color: #00ac86;
+  color: var(--brand-primary, #00ac86);
   flex-shrink: 0;
   transition: transform 0.2s ease;
 }
@@ -241,7 +252,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background-color: #00ac86;
+  background-color: var(--brand-primary, #00ac86);
   color: #ffffff;
   font-size: 10px;
   font-weight: 800;
@@ -293,17 +304,52 @@
 }
 
 .btn-primary {
-  background: #00ac86; /* Company Active Teal */
+  background: var(--brand-primary, #00ac86); /* Company Active Teal */
   color: #ffffff;
   border: none;
   font-size: 13px;
   font-weight: 700;
   padding: 8px 16px;
-  border-radius: 6px;
+  border-radius: var(--brand-btn-radius, 6px);
   cursor: pointer;
   box-shadow: 0 4px 10px rgba(0, 172, 134, 0.25);
   transition: all 0.2s ease;
   outline: none !important;
+}
+
+[data-oem="atlas"] .btn-primary,
+[data-oem="atlas"] .export-pdf-btn,
+[data-oem="atlas"] .readout-btn-primary,
+[data-oem="atlas"] .scaling-dialog-btn-primary,
+[data-oem="atlas"] .result-btn-primary,
+[data-oem="atlas"] .modifier-btn-primary,
+[data-oem="atlas"] .connect-action-btn,
+[data-oem="atlas"] .ble-card-connect-btn,
+[data-oem="atlas"] .modbus-confirm-proceed-btn,
+[data-oem="atlas"] .platform-download-btn,
+[data-oem="atlas"] .alarm-jump-btn,
+[data-oem="atlas"] .web-readonly-app-cta {
+  background: var(--brand-primary, #1a7ba4) !important;
+  color: #ffffff !important;
+  border: none !important;
+  border-radius: var(--brand-btn-radius, 3.2px) !important;
+  font-family: Arial, sans-serif;
+  transition: background 0.2s !important;
+  box-shadow: 0 4px 10px rgba(26, 123, 164, 0.25) !important;
+}
+
+[data-oem="atlas"] .btn-primary:hover,
+[data-oem="atlas"] .export-pdf-btn:hover:not(:disabled),
+[data-oem="atlas"] .readout-btn-primary:hover:not(:disabled),
+[data-oem="atlas"] .scaling-dialog-btn-primary:hover,
+[data-oem="atlas"] .result-btn-primary:hover,
+[data-oem="atlas"] .modifier-btn-primary:hover,
+[data-oem="atlas"] .connect-action-btn:hover:not(:disabled),
+[data-oem="atlas"] .ble-card-connect-btn:hover:not(:disabled),
+[data-oem="atlas"] .modbus-confirm-proceed-btn:hover,
+[data-oem="atlas"] .platform-download-btn:hover,
+[data-oem="atlas"] .alarm-jump-btn:hover {
+  background: var(--brand-primary-hover, #146284) !important;
 }
 
 .btn-primary:hover {
@@ -714,6 +760,32 @@ button.header-mode-indicator.processscape.active::after {
   transform: translateY(0);
 }
 
+[data-oem="atlas"] .landing-cta-btn,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-monitor,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-processscape {
+  background: var(--brand-primary, #1a7ba4);
+  color: #ffffff;
+  border: none;
+  border-radius: var(--brand-btn-radius, 3.2px);
+  font-family: Arial, sans-serif;
+  box-shadow: 0 8px 20px rgba(26, 123, 164, 0.25);
+  transition: background 0.2s, transform 0.2s, box-shadow 0.2s;
+}
+
+[data-oem="atlas"] .landing-cta-btn:hover,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-monitor:hover,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-processscape:hover {
+  background: var(--brand-primary-hover, #146284);
+  transform: translateY(-2px);
+  box-shadow: 0 12px 24px rgba(26, 123, 164, 0.35);
+}
+
+[data-oem="atlas"] .landing-cta-btn:active,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-monitor:active,
+[data-oem="atlas"] .landing-cta-btn.landing-cta-processscape:active {
+  transform: translateY(0);
+}
+
 /* Recent Files on landing page */
 .recent-files-section {
   text-align: left;
@@ -842,26 +914,32 @@ button.header-mode-indicator.processscape.active::after {
 
 /* Material UI Dialog Button Overrides */
 .MuiButton-containedPrimary {
-  background-color: #00ac86 !important;
+  background-color: var(--brand-primary, #00ac86) !important;
   color: #ffffff !important;
+  border-radius: var(--brand-btn-radius, 4px) !important;
 }
 
 .MuiButton-containedPrimary:hover {
-  background-color: #009674 !important;
+  background-color: var(--brand-primary-hover, #009674) !important;
 }
 
 .MuiButton-outlinedPrimary {
-  color: #00ac86 !important;
+  color: var(--brand-primary, #00ac86) !important;
   border-color: rgba(0, 172, 134, 0.5) !important;
+  border-radius: var(--brand-btn-radius, 4px) !important;
+}
+
+[data-oem="atlas"] .MuiButton-outlinedPrimary {
+  border-color: rgba(26, 123, 164, 0.5) !important;
 }
 
 .MuiButton-outlinedPrimary:hover {
-  border-color: #00ac86 !important;
+  border-color: var(--brand-primary, #00ac86) !important;
   background-color: rgba(0, 172, 134, 0.04) !important;
 }
 
 .MuiButton-textPrimary {
-  color: #00ac86 !important;
+  color: var(--brand-primary, #00ac86) !important;
 }
 
 .MuiButton-textPrimary:hover {
@@ -870,7 +948,7 @@ button.header-mode-indicator.processscape.active::after {
 
 /* Override Secondary buttons if used in main buttons */
 .MuiButton-textSecondary {
-  color: #00ac86 !important;
+  color: var(--brand-primary, #00ac86) !important;
 }
 
 .MuiButton-textSecondary:hover {
@@ -879,7 +957,7 @@ button.header-mode-indicator.processscape.active::after {
 
 /* Header Icon Buttons Styling */
 .header-icon-btn {
-  color: #0f172a !important;
+  color: var(--brand-header-text, #0f172a) !important;
   transition: background-color 0.2s ease, transform 0.2s ease !important;
   outline: none !important;
 }

@@ -13,7 +13,28 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
-const extraArgs = process.argv.slice(2);
+let oem = process.env.VITE_OEM || 'suto';
+let mode = process.env.VITE_BUILD_MODE || 'full';
+const extraArgs = [];
+
+for (const arg of process.argv.slice(2)) {
+  if (arg === 'atlas' || arg === 'atlascopco') {
+    oem = 'atlas';
+  } else if (arg === 'suto') {
+    oem = 'suto';
+  } else if (arg === 'basic' || arg === 'full') {
+    mode = arg;
+  } else {
+    extraArgs.push(arg);
+  }
+}
+
+if (oem === 'atlas') {
+  mode = 'basic';
+}
+
+process.env.VITE_OEM = oem;
+process.env.VITE_BUILD_MODE = mode;
 
 if (process.platform === 'darwin') {
   const scriptPath = resolve(__dirname, 'dev-macos.sh');
@@ -26,7 +47,12 @@ if (process.platform === 'darwin') {
 } else {
   const isWin = process.platform === 'win32';
   const cmd = isWin ? 'npx.cmd' : 'npx';
-  const child = spawn(cmd, ['tauri', 'dev', ...extraArgs], {
+  const tauriArgs = ['tauri', 'dev'];
+  if (oem === 'atlas' && !extraArgs.includes('--config')) {
+    tauriArgs.push('--config', 'src-tauri/tauri.atlas.json');
+  }
+  tauriArgs.push(...extraArgs);
+  const child = spawn(cmd, tauriArgs, {
     cwd: rootDir,
     stdio: 'inherit',
     shell: isWin,

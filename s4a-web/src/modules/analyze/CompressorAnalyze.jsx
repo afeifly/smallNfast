@@ -18,6 +18,7 @@ import DatePicker from 'react-datepicker';
 import 'react-datepicker/dist/react-datepicker.css';
 import intl from 'react-intl-universal';
 import TestAPI from '../../api/TestAPI';
+import { getBrandConfig } from '../../util/brand';
 import {
   COMPRESSOR_TYPE_LOAD_UNLOAD,
   COMPRESSOR_TYPE_VARIABLE_FREQUENCY,
@@ -1398,11 +1399,12 @@ export default function CompressorAnalyze() {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       }
 
+      const brandPrefix = getBrandConfig().shortAppName;
       const prefix = analyzeMode === 'flow'
-        ? 'S4A_Flow_Report'
+        ? `${brandPrefix}_Flow_Report`
         : analyzeMode === 'system'
-          ? 'S4A_System_Report'
-          : 'S4A_Compressor_Report';
+          ? `${brandPrefix}_System_Report`
+          : `${brandPrefix}_Compressor_Report`;
 
       let trendGraphCanvas = null;
       if (effTrend) {
@@ -2015,11 +2017,11 @@ export default function CompressorAnalyze() {
                   onClick={() => setReportSetupOpen(true)}
                   disabled={exportingPdf}
                   style={{
-                    background: 'linear-gradient(135deg, #00ac86 0%, #007d61 100%)',
+                    background: 'var(--brand-primary, linear-gradient(135deg, #00ac86 0%, #007d61 100%))',
                     color: '#ffffff',
                     border: 'none',
                     padding: '10px 20px',
-                    borderRadius: '8px',
+                    borderRadius: 'var(--brand-btn-radius, 8px)',
                     fontSize: '13px',
                     fontWeight: '700',
                     cursor: exportingPdf ? 'wait' : 'pointer',

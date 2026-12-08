@@ -1,6 +1,7 @@
 import React, { Component } from 'react';
 import * as d3 from 'd3';
 import intl from 'react-intl-universal';
+import { isAtlasOem } from '../../util/brand';
 
 import './css/style.css';
 
@@ -18,13 +19,17 @@ class Loading extends Component {
         data-status={ defaultVisible === true ? 'active' : ''}>
         
         <div className="loading-content-card">
-          <svg className="loading-svg" width="64" height="64">
-            <g className="loading-back" transform="translate(32, 32)"/>
-            <g transform="translate(32, 32)">
-              <circle r="4" fill="#00ac86"/>
-              <path id="loading-pointer" d="M-4 0 L0 -16 L4 0z" fill="#00ac86"/>
-            </g>
-          </svg>
+          {isAtlasOem() ? (
+            <div className="atlas-loading-spinner" aria-hidden="true" />
+          ) : (
+            <svg className="loading-svg" width="64" height="64">
+              <g className="loading-back" transform="translate(32, 32)"/>
+              <g transform="translate(32, 32)">
+                <circle r="4" fill="#00ac86"/>
+                <path id="loading-pointer" d="M-4 0 L0 -16 L4 0z" fill="#00ac86"/>
+              </g>
+            </svg>
+          )}
           
           <div className="loading-text-container">
             <span className="loading-main-message">{intl.get('APP_LOADING') || 'Loading...'}</span>
@@ -44,6 +49,7 @@ class Loading extends Component {
   }
 
   draw() {
+    if (isAtlasOem()) return;
     let data = [
       {name: "1", value: 18, color: '#00ac86'},
       {name: "2", value: 18, color: '#00ac86'},

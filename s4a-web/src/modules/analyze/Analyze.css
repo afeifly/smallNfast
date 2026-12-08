@@ -36,15 +36,20 @@
 .sidebar-reload-btn {
   width: 100%;
   padding: 10px 16px;
-  background: linear-gradient(135deg, #00ac86 0%, #007d61 100%);
+  background: linear-gradient(135deg, var(--brand-primary, #00ac86) 0%, var(--brand-primary-hover, #007d61) 100%);
   color: #ffffff;
   border: none;
-  border-radius: 8px;
+  border-radius: var(--brand-btn-radius, 8px);
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
   transition: all 0.2s ease;
   box-shadow: 0 4px 12px rgba(0, 172, 134, 0.2);
+}
+
+[data-oem="atlas"] .sidebar-reload-btn {
+  background: var(--brand-primary, #1a7ba4);
+  box-shadow: 0 4px 12px rgba(26, 123, 164, 0.2);
 }
 
 .sidebar-reload-btn:hover:not(:disabled) {
@@ -371,8 +376,8 @@
 
 .atc-pill-btn.active,
 .atc-chip-btn.active {
-  background: #00ac86;
-  border-color: #00ac86;
+  background: var(--brand-primary, #00ac86);
+  border-color: var(--brand-primary, #00ac86);
   color: #fff;
 }
 
@@ -678,7 +683,7 @@
   justify-content: space-between;
   align-items: flex-start;
   gap: 24px;
-  border-bottom: 3px solid #00ac86;
+  border-bottom: 3px solid var(--brand-primary, #00ac86);
   padding-bottom: 18px;
 }
 
@@ -687,7 +692,7 @@
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.08em;
-  color: #007d61;
+  color: var(--brand-primary-hover, #007d61);
   background: rgba(0, 172, 134, 0.12);
   padding: 3px 10px;
   margin-bottom: 10px;

@@ -12,6 +12,7 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import WarningAmberIcon from '@mui/icons-material/WarningAmber';
 import DataModifierEngine from './DataModifierEngine';
 import TestAPI from '../../api/TestAPI';
+import { getBrandConfig } from '../../util/brand';
 import './css/DataModifierModal.css';
 
 const DEFAULT_COLORS = [
@@ -2051,7 +2052,7 @@ export default function DataModifierModal({ open, onClose, onFileReloaded }) {
               checked={autoOpenAfterExport}
               onChange={(e) => setAutoOpenAfterExport(e.target.checked)}
             />
-            {intl.get('MOD_OPEN_GENERATED_IMMEDIATELY') || 'Open generated file in S4A immediately'}
+            {intl.get('MOD_OPEN_GENERATED_IMMEDIATELY', { brand: getBrandConfig().appName }) || `Open generated file in ${getBrandConfig().appName} immediately`}
           </label>
 
           {isExporting && (

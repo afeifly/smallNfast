@@ -4,6 +4,7 @@ import 'react-datepicker/dist/react-datepicker.css';
 import intl from 'react-intl-universal';
 import TauriSutoAPI from '../../api/TauriSutoAPI';
 import { resolveDeviceTypeName } from '../../util/platform';
+import { getBrandConfig } from '../../util/brand';
 import { getOnlineCache } from '../onlineview/OnlineView';
 import { resolveLoggerType, isS332Family, _readoutSessionCache, updateReadoutCache } from './readoutSession';
 import './ReadoutView.css';
@@ -1162,7 +1163,7 @@ export default function ReadoutView({
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
                   </svg>
-                  {intl.get('ANALYZE_IN_S4A') || 'Analyze in S4A (Graphic & Table)'}
+                  {intl.get('ANALYZE_IN_S4A', { brand: getBrandConfig().appName }) || `Analyze in ${getBrandConfig().appName} (Graphic & Table)`}
                 </button>
                 <button className="readout-btn-secondary" onClick={handleDownloadFile}>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1724,7 +1725,7 @@ export default function ReadoutView({
             <div className="readout-section-header">
               <div className="readout-section-title-group">
                 <h3>{intl.get('RECORDED_MEASUREMENT_SESSIONS') || 'Recorded Measurement Sessions'}</h3>
-                <p>{intl.get('READOUT_SESSIONS_DESC') || 'Select a recorded session to read and export directly into a standard S4A CSV file.'}</p>
+                <p>{intl.get('READOUT_SESSIONS_DESC', { brand: getBrandConfig().appName }) || `Select a recorded session to read and export directly into a standard ${getBrandConfig().appName} CSV file.`}</p>
               </div>
               <div className="readout-section-actions">
                 <button

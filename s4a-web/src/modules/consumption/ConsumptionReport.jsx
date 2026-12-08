@@ -1082,11 +1082,11 @@ export default function ConsumptionReport() {
                 onClick={handleExportPdf}
                 disabled={exportingPdf}
                 style={{
-                  background: 'linear-gradient(135deg, #00ac86 0%, #007d61 100%)',
+                  background: 'var(--brand-primary, linear-gradient(135deg, #00ac86 0%, #007d61 100%))',
                   color: '#ffffff',
                   border: 'none',
                   padding: '10px 20px',
-                  borderRadius: '8px',
+                  borderRadius: 'var(--brand-btn-radius, 8px)',
                   fontSize: '13px',
                   fontWeight: '700',
                   cursor: exportingPdf ? 'wait' : 'pointer',

@@ -1,0 +1,11 @@
+{
+  "productName": "atlas-app",
+  "identifier": "com.atlas.analyzer",
+  "app": {
+    "windows": [
+      {
+        "title": "Atlas Air Analyzer"
+      }
+    ]
+  }
+}

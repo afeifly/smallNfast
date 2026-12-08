@@ -21,7 +21,17 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/src-tauri"
-APP="$SRC/target/debug/s4a-app Dev.app"
+OEM="${VITE_OEM:-suto}"
+if [[ "$OEM" == "atlas" ]]; then
+  export VITE_BUILD_MODE="basic"
+  APP="$SRC/target/debug/atlas-app Dev.app"
+  BUNDLE_ID="com.atlas.analyzer"
+  DISPLAY_NAME="Atlas Air Analyzer"
+else
+  APP="$SRC/target/debug/s4a-app Dev.app"
+  BUNDLE_ID="com.s4a.app"
+  DISPLAY_NAME="S4A Data Studio"
+fi
 DEV_URL="http://localhost:5173"
 
 if [[ "$(uname)" != "Darwin" ]]; then
@@ -81,7 +91,7 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/s4a-app"
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -89,11 +99,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleExecutable</key>
 	<string>s4a-app</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.s4a.app</string>
+	<string>${BUNDLE_ID}</string>
 	<key>CFBundleName</key>
 	<string>s4a-app</string>
 	<key>CFBundleDisplayName</key>
-	<string>S4A Data Studio</string>
+	<string>${DISPLAY_NAME}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

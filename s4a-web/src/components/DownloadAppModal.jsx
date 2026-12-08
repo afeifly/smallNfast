@@ -1,18 +1,19 @@
 import React from 'react';
 import './DownloadAppModal.css';
 import { checkIsWeb } from '../util/platform';
-import { isBasicMode } from '../util/buildMode';
+import { getBrandConfig } from '../util/brand';
 import intl from 'react-intl-universal';
 
 export default function DownloadAppModal({ isOpen, onClose, version = '0.1.0' }) {
   if (!isOpen) return null;
 
+  const brand = getBrandConfig();
   const isWebMode = checkIsWeb();
   const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
   const isCurrentMac = /Macintosh|Mac OS X/i.test(ua);
   const isCurrentWin = /Windows/i.test(ua);
   const isCurrentAndroid = /Android/i.test(ua);
-  const filePrefix = isBasicMode() ? 's4a_basic' : 's4a';
+  const filePrefix = brand.downloadPrefix;
 
   const platforms = [
     {
@@ -137,8 +138,8 @@ export default function DownloadAppModal({ isOpen, onClose, version = '0.1.0' })
   };
 
   const modalTitle = isWebMode
-    ? (intl.get('TRY_APP') || 'Download S4A for Your Device')
-    : (intl.get('ABOUT_S4A') || 'About S4A');
+    ? (intl.get('TRY_APP', { brand: brand.appName }) || `Download ${brand.appName} for Your Device`)
+    : (intl.get('ABOUT_S4A', { brand: brand.appName }) || `About ${brand.appName}`);
 
   return (
     <div className="download-modal-overlay" onClick={onClose}>
@@ -153,7 +154,7 @@ export default function DownloadAppModal({ isOpen, onClose, version = '0.1.0' })
             <p>
               {isWebMode
                 ? (intl.get('DL_WEB_SUBTITLE') || 'Select your operating system package or check communication compatibility below.')
-                : (intl.get('DL_NATIVE_SUBTITLE', { version }) || `S4A - Smart Software for Automation (v${version}) • SUTO iTEC`)}
+                : (intl.get('DL_NATIVE_SUBTITLE', { brand: brand.appName, vendor: brand.vendorName, version }) || `${brand.appName} (v${version}) • ${brand.vendorName}`)}
             </p>
           </div>
           <button className="download-modal-close" onClick={onClose} aria-label={intl.get('CLOSE') || 'Close dialog'}>
@@ -253,7 +254,7 @@ export default function DownloadAppModal({ isOpen, onClose, version = '0.1.0' })
         {/* Modal Footer */}
         <div className="download-modal-footer">
           <div className="download-footer-note">
-            💡 S4A <strong>v{version}</strong> • {isWebMode ? (intl.get('DL_FOOTER_WEB') || 'Standalone desktop & mobile packages provide native hardware access.') : (intl.get('DL_FOOTER_NATIVE') || 'Native Direct hardware I/O & ProcessScape engine active.')}
+            💡 {brand.appName} <strong>v{version}</strong> • {isWebMode ? (intl.get('DL_FOOTER_WEB') || 'Standalone desktop & mobile packages provide native hardware access.') : (intl.get('DL_FOOTER_NATIVE') || 'Native Direct hardware I/O & ProcessScape engine active.')}
           </div>
           <button className="download-footer-close-btn" onClick={onClose}>
             {intl.get('CLOSE') || 'Close'}

@@ -308,7 +308,7 @@ export default function ReportSetupDialog({
           variant="contained"
           color="primary"
           onClick={handleConfirmExport}
-          style={{ fontWeight: 700, borderRadius: '6px', background: '#00ac86' }}
+          style={{ fontWeight: 700, borderRadius: 'var(--brand-btn-radius, 6px)', background: 'var(--brand-primary, #00ac86)' }}
         >
           {intl.get('COMP_EXPORT_PDF') || 'Export PDF'}
         </Button>

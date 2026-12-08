@@ -6,6 +6,7 @@ import './OnlineView.css';
 
 import { resolveChannelResolution, formatChannelValue } from '../../util/resolution';
 import { resolveDeviceTypeName } from '../../util/platform';
+import { getBrandConfig } from '../../util/brand';
 import { subscribeLive, setViewDemand, pollOnce } from '../../util/liveDataSource';
 
 function formatValue(val, resolution = 2) {
@@ -255,7 +256,7 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
     for (const ch of channels) {
       const devName = ch.device_description?.trim()
         || sysInfo?.device_name
-        || 'SUTO DS310 Main Unit';
+        || `${getBrandConfig().shortVendor} DS310 Main Unit`;
       const sensorKey = ch.sensor_key
         || `${ch.slaver_type ?? ''}&${ch.slaver_addr ?? ''}&${ch.sub_device_id ?? ''}&${ch.sensor_id ?? ''}`;
       const cardKey = `${devName}__${sensorKey}`;

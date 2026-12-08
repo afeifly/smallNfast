@@ -308,10 +308,11 @@ export default function SelectSessionModal() {
           onClick={handleSelect}
           disabled={loading || preparing || detailLoading || !selectedSession}
           sx={{
-            backgroundColor: '#00ac86',
+            backgroundColor: 'var(--brand-primary, #00ac86)',
+            borderRadius: 'var(--brand-btn-radius, 4px)',
             textTransform: 'none',
             boxShadow: 'none',
-            '&:hover': { backgroundColor: '#009272', boxShadow: 'none' }
+            '&:hover': { backgroundColor: 'var(--brand-primary-hover, #009272)', boxShadow: 'none' }
           }}
         >
           {loading ? (intl.get('APP_LOADING') || 'Loading...') : mode === 'append'

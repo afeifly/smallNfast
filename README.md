@@ -63,22 +63,28 @@ A **Full-stack Document Translation & Center** application.
 
 ## PM2 Deployment
 
-All three web applications (`s4c-web`, `s4a-web`, and `creatorcenter`) are configured to run under PM2.
+Web applications (`s4c-web`, `s4a-web`, `creatorcenter`, etc.) are configured to run in production under PM2 via `ecosystem.config.cjs`.
 
-- **s4c-web**: Runs in production mode serving the static build folder.
-- **s4a-web**: Runs in development CSD mode (`npm run dev:csd`) using the Vite dev server to dynamically load and parse `.csd` binary files.
+- **s4c-web**: Runs in production mode serving static builds (`dist` and `dist-ac`).
+- **s4a-web**: Runs 3 production static builds via `serve` (`dist/full`, `dist/basic`, and `dist/atlas`).
 - **creatorcenter**: Runs in production mode serving the built frontend assets directly from the FastAPI backend.
 
 ### Ports Configured
-- **s4c-web**: `http://localhost:9018` (production static build)
-- **s4a-web**: `http://localhost:9019` (CSD development server)
-- **creatorcenter**: `http://localhost:9020` (production FastAPI + React frontend)
+- **s4c-web**: `http://127.0.0.1:9018` (production static build)
+- **s4c-web-ac**: `http://127.0.0.1:9024` (Atlas Copco OEM static build)
+- **s4a**: `http://127.0.0.1:9019` (`s4a-web` full static build)
+- **s4a-basic**: `http://127.0.0.1:9020` (`s4a-web` basic static build)
+- **s4a-atlas**: `http://127.0.0.1:9028` (`s4a-web` Atlas Copco OEM static build)
+- **creatorcenter**: `http://127.0.0.1:9022` (production FastAPI + React frontend)
 
 ### Prerequisites
-Make sure `s4c-web` and `creatorcenter` frontend are built, and Python packages are installed:
+Make sure `s4c-web`, `s4a-web`, and `creatorcenter` frontends are built, and Python packages are installed:
 ```bash
-# Build s4c-web
-cd s4c-web && npm run build && cd ..
+# Build s4c-web (standard + Atlas Copco OEM)
+cd s4c-web && npm ci && npm run build && npm run build:atlascopco && cd ..
+
+# Build s4a-web (full + basic + atlas OEM into dist/full, dist/basic, dist/atlas)
+cd s4a-web && npm ci && npm run build:all && cd ..
 
 # Setup creatorcenter
 cd creatorcenter
@@ -90,7 +96,26 @@ python3.13 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 cd ..
 ```
-Note: `s4a-web` runs Vite's development server, so you do not need to build it beforehand.
+
+### Updating on the Server (after `git pull`)
+Whenever you pull new changes on the server, rebuild the affected static bundles and restart the PM2 processes:
+
+```bash
+# 1. Pull latest code
+git pull
+
+# 2. Rebuild all 3 s4a-web variants (run npm ci/install first if package.json changed)
+cd s4a-web && npm run build:all && cd ..
+
+# 3. Restart the 3 s4a-web PM2 services
+pm2 restart s4a s4a-basic s4a-atlas
+```
+
+If `ecosystem.config.cjs` itself was updated, reload it and save the process list:
+```bash
+pm2 startOrReload ecosystem.config.cjs
+pm2 save
+```
 
 ### Managing via PM2
 You can start, stop, or manage all apps simultaneously using the root-level `ecosystem.config.cjs` from the workspace root:

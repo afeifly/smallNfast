@@ -3,6 +3,7 @@ import intl from 'react-intl-universal';
 import TauriSutoAPI from '../api/TauriSutoAPI';
 import BleSutoAPI from '../api/BleSutoAPI';
 import { checkIsNative, checkIsLanBridge, isMobile } from '../util/platform';
+import { getBrandConfig } from '../util/brand';
 import {
   getDefaultSubnet,
   scanLanRange,
@@ -69,6 +70,7 @@ export default function DeviceConnectModal({
   initialMode = 'manual',
   singleDeviceMode = true
 }) {
+  const brand = getBrandConfig();
   const isNative = checkIsNative();
   const isMobileNative = isMobile && !checkIsLanBridge();
   const isDesktopNative = isNative && !isMobileNative;
@@ -1096,11 +1098,11 @@ export default function DeviceConnectModal({
                 onClick={handleDetectSutoDevice}
                 disabled={loading || modbusDiscovering || !modbusHost}
                 title={!modbusHost
-                  ? (intl.get('DEV_ENTER_HOST_IP_FIRST_TITLE') || "Enter Host IP first to scan SUTO channels")
-                  : (intl.get('DEV_QUERY_SUTO_CHANNELS_TITLE') || "Query device at this IP and read SUTO channels")}
+                  ? (intl.get('DEV_ENTER_HOST_IP_FIRST_TITLE', { vendor: brand.shortVendor }) || `Enter Host IP first to scan ${brand.shortVendor} channels`)
+                  : (intl.get('DEV_QUERY_SUTO_CHANNELS_TITLE', { vendor: brand.shortVendor }) || `Query device at this IP and read ${brand.shortVendor} channels`)}
               >
                 {modbusDiscovering && <span className="spinner-sm" style={{ marginRight: '6px' }} />}
-                <span>{intl.get('DEV_SCAN_CHANNELS_SUTO_ONLY') || 'Scan Channels (SUTO only)'}</span>
+                <span>{intl.get('DEV_SCAN_CHANNELS_SUTO_ONLY', { vendor: brand.shortVendor }) || `Scan Channels (${brand.shortVendor} only)`}</span>
               </button>
             </div>
           </div>
@@ -1476,7 +1478,7 @@ export default function DeviceConnectModal({
                   {intl.get('DEV_WEB_READONLY_TITLE') || 'Read-Only Preview in Web Browser'}
                 </div>
                 <div className="web-readonly-app-desc">
-                  {intl.get('DEV_WEB_TRY_DOWNLOAD_APP') || 'Try downloading the S4A App for full communication support (Direct USB, Ethernet TCP, WebAPI, and Modbus TCP/RTU).'}
+                  {intl.get('DEV_WEB_TRY_DOWNLOAD_APP', { brand: brand.appName }) || `Try downloading the ${brand.appName} App for full communication support (Direct USB, Ethernet TCP, WebAPI, and Modbus TCP/RTU).`}
                 </div>
               </div>
               <span className="web-readonly-app-cta">
@@ -1988,7 +1990,7 @@ export default function DeviceConnectModal({
                   {intl.get('DEV_REPLACE_CHANNELS_MSG_PART2') || ' to discover channels.'}
                 </p>
                 <p style={{ margin: 0, fontSize: 12, color: '#64748b', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6, padding: '8px 10px', lineHeight: 1.45, textAlign: 'left' }}>
-                  ℹ️ <strong>{intl.get('DEV_NOTE_LABEL') || 'Note:'}</strong> {intl.get('DEV_REPLACE_CHANNELS_NOTE') || 'Auto-fetching channel structures is only supported on certain SUTO devices and gateways with built-in metadata support. Standard 3rd-party Modbus devices should be configured manually using \u201cAdd Channel\u201d.'}
+                  ℹ️ <strong>{intl.get('DEV_NOTE_LABEL') || 'Note:'}</strong> {intl.get('DEV_REPLACE_CHANNELS_NOTE', { vendor: brand.shortVendor }) || `Auto-fetching channel structures is only supported on certain ${brand.shortVendor} devices and gateways with built-in metadata support. Standard 3rd-party Modbus devices should be configured manually using \u201cAdd Channel\u201d.`}
                 </p>
               </div>
               <div className="modbus-confirm-actions">

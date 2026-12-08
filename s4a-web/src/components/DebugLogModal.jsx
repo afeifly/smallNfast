@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import intl from 'react-intl-universal';
 import TauriSutoAPI from '../api/TauriSutoAPI';
+import { getBrandConfig } from '../util/brand';
 import './DebugLogModal.css';
 
 export default function DebugLogModal({ isOpen, onClose }) {
@@ -106,7 +107,7 @@ export default function DebugLogModal({ isOpen, onClose }) {
           <div className="debug-log-header-left">
             <span className="debug-log-icon">📋</span>
             <div>
-              <h3 className="debug-log-title">{intl.get('DBG_TITLE') || 'S4A System & Diagnostic Logs'}</h3>
+              <h3 className="debug-log-title">{intl.get('DBG_TITLE', { brand: getBrandConfig().appName }) || `${getBrandConfig().appName} System & Diagnostic Logs`}</h3>
             </div>
           </div>
           <div className="debug-log-header-right">

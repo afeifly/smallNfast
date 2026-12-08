@@ -7,6 +7,7 @@
 
 import React from 'react';
 import intl from 'react-intl-universal';
+import { getBrandConfig } from '../../util/brand';
 
 export default function ReportCoverPage({
   coverRef,
@@ -36,7 +37,7 @@ export default function ReportCoverPage({
       {/* Top Brand Header */}
       <div className="cover-header-band">
         <div className="cover-title-block">
-          <div className="cover-badge">S4A COMPRESSED AIR AUDIT</div>
+          <div className="cover-badge">{getBrandConfig().auditBadge}</div>
           <h1 className="cover-main-title">{reportTitle}</h1>
           <p className="cover-subtitle">{reportSubtitle}</p>
         </div>

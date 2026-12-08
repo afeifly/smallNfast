@@ -23,19 +23,28 @@ module.exports = {
     {
       name: 's4a',
       cwd: './s4a-web',
-      script: 'npm',
-      args: 'run dev:full -- --port 9019 --host 127.0.0.1',
+      script: 'npx',
+      args: 'serve -s dist/full -l tcp://127.0.0.1:9019',
       env: {
-        NODE_ENV: 'development'
+        NODE_ENV: 'production'
       }
     },
     {
       name: 's4a-basic',
       cwd: './s4a-web',
-      script: 'npm',
-      args: 'run dev:basic -- --port 9020 --host 127.0.0.1',
+      script: 'npx',
+      args: 'serve -s dist/basic -l tcp://127.0.0.1:9020',
       env: {
-        NODE_ENV: 'development'
+        NODE_ENV: 'production'
+      }
+    },
+    {
+      name: 's4a-atlas',
+      cwd: './s4a-web',
+      script: 'npx',
+      args: 'serve -s dist/atlas -l tcp://127.0.0.1:9028',
+      env: {
+        NODE_ENV: 'production'
       }
     },
 

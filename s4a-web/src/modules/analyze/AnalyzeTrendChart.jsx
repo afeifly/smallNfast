@@ -19,13 +19,8 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, useImperativeHandle, forwardRef } from 'react';
 import * as d3 from 'd3';
 import intl from 'react-intl-universal';
-import Dialog from '@mui/material/Dialog';
-import DialogTitle from '@mui/material/DialogTitle';
-import DialogContent from '@mui/material/DialogContent';
-import DialogActions from '@mui/material/DialogActions';
-import Button from '@mui/material/Button';
 import TestAPI from '../../api/TestAPI';
-import ColorPicker from '../../components/color/ColorPicker';
+import ExcalidrawColorDialog from '../../components/color/ExcalidrawColorDialog.jsx';
 import { convertElectricalValueToFlow } from '../../analysis/AnalysisStore.js';
 import { Compressor } from '../../analysis/CompressorEngine.js';
 import { convertFlowRate, isFlowRateUnit } from '../../analysis/MeasurementUnit.js';
@@ -351,7 +346,6 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
   const [draggingLeak, setDraggingLeak] = useState(false);
   const [dragYDomain, setDragYDomain] = useState(null);
   const [colorDialogTarget, setColorDialogTarget] = useState(null); // { colorKey, name, color } | null
-  const [draftColor, setDraftColor] = useState('');
 
   const selectedCompConfig = JSON.stringify(
     (compressors || []).filter((c) => c.Selected).map((c) => (typeof c.toJSON === 'function' ? c.toJSON() : c))
@@ -1268,8 +1262,7 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
                   aria-label={`${intl.get('COMP_CURVE_COLOR') || 'Curve color'}: ${s.name} (${s.colorChannelId})`}
                   data-color={s.color}
                   onClick={() => {
-                    setDraftColor(s.color);
-                    setColorDialogTarget({ colorKey: s.colorKey, name: s.name, color: s.color });
+                    setColorDialogTarget({ colorKey: s.colorKey, name: s.name, color: s.color || '#00ac86' });
                   }}
                 >
                   <span className="atc-legend-dot" style={{ backgroundColor: s.color }} />
@@ -1293,45 +1286,17 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
         </div>
       )}
 
-      {/* Curated Curve Color Picker Dialog (reused from Graphic View's ChannelSetting) */}
-      <Dialog
-        maxWidth="md"
+      <ExcalidrawColorDialog
         open={Boolean(colorDialogTarget)}
+        color={colorDialogTarget?.color || '#00ac86'}
+        label={colorDialogTarget?.name || ''}
         onClose={() => setColorDialogTarget(null)}
-      >
-        <DialogTitle className="dialog-title">
-          {intl.get('DISPLAY_SETTING') || 'Display Setting'}
-        </DialogTitle>
-        <DialogContent>
-          {colorDialogTarget?.name && (
-            <div style={{ paddingTop: 8, fontWeight: 700, fontSize: 13, color: '#0f172a' }}>
-              {colorDialogTarget.name}
-            </div>
-          )}
-          <div style={{ paddingTop: 8 }}>{intl.get('COLOR') || 'Color'}</div>
-          <ColorPicker
-            value={draftColor}
-            onChange={(nextColor) => setDraftColor(nextColor)}
-          />
-        </DialogContent>
-        <DialogActions className="dialog-footer">
-          <Button onClick={() => setColorDialogTarget(null)}>
-            {intl.get('CANCEL') || 'Cancel'}
-          </Button>
-          <Button
-            color="primary"
-            variant="contained"
-            onClick={() => {
-              if (colorDialogTarget?.colorKey && draftColor && onChangeSeriesColors) {
-                onChangeSeriesColors({ ...seriesColors, [colorDialogTarget.colorKey]: draftColor });
-              }
-              setColorDialogTarget(null);
-            }}
-          >
-            {intl.get('OK') || 'OK'}
-          </Button>
-        </DialogActions>
-      </Dialog>
+        onApply={(nextColor) => {
+          if (colorDialogTarget?.colorKey && onChangeSeriesColors) {
+            onChangeSeriesColors({ ...seriesColors, [colorDialogTarget.colorKey]: nextColor });
+          }
+        }}
+      />
     </div>
   );
 });

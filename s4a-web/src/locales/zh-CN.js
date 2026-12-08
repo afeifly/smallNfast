@@ -21,6 +21,7 @@ export default {
   "OK": "确定",
   "DISPLAY_SETTING": "显示设置",
   "COLOR": "颜色",
+  "COLOR_PICKER": "颜色选择",
   "VISIBLE": "可见",
   "SET_AS_MAIN_YAXIS": "设为主Y轴",
   "RECENT_CSD_FILES": "最近的 CSD 文件",

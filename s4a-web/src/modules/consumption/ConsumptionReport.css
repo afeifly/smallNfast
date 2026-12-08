@@ -7,6 +7,46 @@
   overflow: hidden;
 }
 
+.cons-color-picker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+.cons-color-picker:hover {
+  transform: scale(1.12);
+}
+
+.cons-color-picker:focus-visible {
+  outline: 2px solid #00ac86;
+  outline-offset: 1px;
+}
+
+.cons-reset-colors-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.cons-reset-colors-btn:hover {
+  border-color: #00ac86;
+  color: #00ac86;
+}
+
 /* Print CSS - Consolidated at the end of the file */
 
 /* Sidebar Column Selector */

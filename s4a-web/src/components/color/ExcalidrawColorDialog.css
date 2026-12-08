@@ -1,0 +1,98 @@
+.excalidraw-color-series {
+  font-size: 12px;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.excalidraw-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 32px);
+  gap: 8px;
+}
+
+.excalidraw-swatch-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  padding: 0;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.excalidraw-swatch-btn:hover {
+  transform: scale(1.08);
+}
+
+.excalidraw-swatch-btn.selected {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #00ac86;
+}
+
+.excalidraw-color-divider {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 12px 0;
+}
+
+.excalidraw-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.excalidraw-custom-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  margin-right: auto;
+}
+
+.excalidraw-custom-swatch-wrap {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.excalidraw-custom-swatch-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.excalidraw-custom-swatch-wrap input[type="color"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.excalidraw-hex-input {
+  width: 82px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  color: #0f172a;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.excalidraw-hex-input:focus {
+  border-color: #00ac86;
+  background: #ffffff;
+}

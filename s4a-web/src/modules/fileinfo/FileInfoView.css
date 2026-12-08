@@ -129,6 +129,31 @@
   word-break: break-all;
 }
 
+.filename-link-btn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #00ac86;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-decoration: none;
+  cursor: pointer;
+  word-break: break-all;
+  transition: color 0.15s ease;
+}
+
+.filename-link-btn:hover {
+  color: #007d61;
+  text-decoration: none;
+}
+
+.filename-link-btn:focus-visible {
+  outline: 2px solid #00ac86;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 .duration-highlight {
   font-weight: 700;
   color: #00ac86;
@@ -329,6 +354,16 @@
   .filename-highlight {
     padding: 2px 6px;
     font-size: 11px;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  .filename-link-btn {
+    font-size: 12px;
     max-width: 180px;
     overflow: hidden;
     text-overflow: ellipsis;

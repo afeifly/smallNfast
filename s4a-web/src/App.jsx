@@ -1608,13 +1608,6 @@ function App() {
                   {intl.get('COMPRESSOR_ANALYZE') || 'Compressor Analyze'}
                 </button>
               )}
-              <button
-                className="tab-btn"
-                disabled={Boolean(TestAPI.isStdbMode && TestAPI.isStdbMode())}
-                onClick={() => { TauriSutoAPI.logClientEvent('INFO', 'FILE', 'Data modifier opened'); setModifierOpen(true); }}
-              >
-                {intl.get('DATA_STUDIO') || 'Data Studio'}
-              </button>
             </div>
           ) : null}
 
@@ -2386,7 +2379,13 @@ function App() {
           /* File Analyze Mode with loaded file */
           <div className="view-content-wrapper" key={stdbAppendVersion}>
             {activeTab === 'fileinfo' ? (
-              <FileInfoView />
+              <FileInfoView
+                onOpenDataStudio={() => {
+                  if (TestAPI.isStdbMode && TestAPI.isStdbMode()) return;
+                  TauriSutoAPI.logClientEvent('INFO', 'FILE', 'Data modifier opened');
+                  setModifierOpen(true);
+                }}
+              />
             ) : activeTab === 'graphic' ? (
               <GraphicView />
             ) : activeTab === 'table' ? (

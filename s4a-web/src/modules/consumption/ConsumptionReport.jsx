@@ -7,7 +7,10 @@ import TestAPI from '../../api/TestAPI';
 import { runReport } from './ConsumptionEngine';
 import { exportReportToPdf } from '../../util/reportPdfExport.js';
 import ResizableSidebar from '../../components/ResizableSidebar.jsx';
+import ExcalidrawColorDialog from '../../components/color/ExcalidrawColorDialog.jsx';
 import './ConsumptionReport.css';
+
+const EMPTY_SERIES_COLORS = {};
 
 // Sleek modern icons in SVG format
 const Icons = {
@@ -131,10 +134,13 @@ function ConsumptionChart({
   currency,
   reportUnit,
   height = 320,
-  isPrint = false
+  isPrint = false,
+  seriesColors = EMPTY_SERIES_COLORS,
+  onChangeSeriesColors = null,
 }) {
   const svgRef = React.useRef(null);
   const tooltipRef = React.useRef(null);
+  const [colorDialogTarget, setColorDialogTarget] = React.useState(null); // { key, label, color } | null
 
   // Compute report data for this page's exact time frame and bucket interval
   const reportData = React.useMemo(() => {
@@ -264,7 +270,7 @@ function ConsumptionChart({
       .selectAll('g')
       .data(stackedData)
       .join('g')
-      .attr('fill', (d, i) => colors[i % colors.length]);
+      .attr('fill', (d, i) => seriesColors[d.key] || colors[i % colors.length]);
 
     gStack.selectAll('rect')
       .data(d => d)
@@ -305,7 +311,7 @@ function ConsumptionChart({
     if (activeGroup.mainChannelId != null) {
       const mainKey = `main_${activeGroup.mainChannelId}`;
       svgEl.append('g')
-        .attr('fill', '#475569')
+        .attr('fill', seriesColors[mainKey] || '#475569')
         .selectAll('rect')
         .data(chartData)
         .join('rect')
@@ -341,42 +347,81 @@ function ConsumptionChart({
           d3.select(this).attr('opacity', 1);
         });
     }
-  }, [reportData, activeGroup, costPerUnit, currency, reportUnit, height]);
+  }, [reportData, activeGroup, costPerUnit, currency, reportUnit, height, seriesColors]);
 
   const legendItems = React.useMemo(() => {
     if (!activeGroup || !reportData) return [];
     const items = [];
     const colors = ['#00ac86', '#3b82f6', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6', '#f43f5e'];
     activeGroup.subChannelIds.forEach((cid, i) => {
-      const col = reportData.columns.find(c => c.key === `ch_${cid}`);
+      const key = `ch_${cid}`;
+      const col = reportData.columns.find(c => c.key === key);
       items.push({
+        key,
         label: col ? col.label : `Ch${cid}`,
-        color: colors[i % colors.length]
+        color: seriesColors[key] || colors[i % colors.length]
       });
     });
     if (activeGroup.mainChannelId != null) {
-      const col = reportData.columns.find(c => c.key === `main_${activeGroup.mainChannelId}`);
+      const mainKey = `main_${activeGroup.mainChannelId}`;
+      const col = reportData.columns.find(c => c.key === mainKey);
       items.push({
+        key: mainKey,
         label: col ? `${col.label} (${intl.get('CONS_MAIN') || 'Main'})` : (intl.get('CONS_MAIN_CHANNEL') || 'Main Channel'),
-        color: '#475569'
+        color: seriesColors[mainKey] || '#475569'
       });
     }
     return items;
-  }, [activeGroup, reportData]);
+  }, [activeGroup, reportData, seriesColors]);
 
   return (
     <div className="chart-container-div" style={{ minHeight: `${height + 35}px`, display: 'flex', flexDirection: 'column', gap: '8px' }}>
       <svg ref={svgRef} className="d3-chart-svg" style={{ height: `${height}px`, width: '100%' }}></svg>
       <div ref={tooltipRef} className="d3-tooltip" style={{ opacity: 0 }}></div>
       {legendItems.length > 0 && (
-        <div className="chart-legend-container" style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', justifyContent: 'center', padding: '2px 10px' }}>
-          {legendItems.map((item, idx) => (
-            <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', fontWeight: 700, color: '#475569' }}>
-              <span style={{ display: 'inline-block', width: '12px', height: '12px', borderRadius: '3px', backgroundColor: item.color }}></span>
+        <div className="chart-legend-container" style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', justifyContent: 'center', alignItems: 'center', padding: '2px 10px' }}>
+          {legendItems.map((item) => (
+            <div key={item.key} style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 700, color: '#475569' }}>
+              {!isPrint && onChangeSeriesColors ? (
+                <button
+                  type="button"
+                  className="cons-color-picker"
+                  title={intl.get('COLOR_PICKER') || 'Color Picker'}
+                  aria-label={`${intl.get('COLOR_PICKER') || 'Color Picker'}: ${item.label}`}
+                  data-color={item.color}
+                  onClick={() => setColorDialogTarget({ key: item.key, label: item.label, color: item.color })}
+                >
+                  <span style={{ display: 'inline-block', width: '12px', height: '12px', borderRadius: '3px', backgroundColor: item.color }}></span>
+                </button>
+              ) : (
+                <span style={{ display: 'inline-block', width: '12px', height: '12px', borderRadius: '3px', backgroundColor: item.color }}></span>
+              )}
               <span>{item.label}</span>
             </div>
           ))}
+          {!isPrint && onChangeSeriesColors && Object.keys(seriesColors).length > 0 && (
+            <button
+              type="button"
+              className="cons-reset-colors-btn no-print"
+              onClick={() => onChangeSeriesColors({})}
+            >
+              {intl.get('COMP_RESET_CURVE_COLORS') || 'Reset colors'}
+            </button>
+          )}
         </div>
+      )}
+      {!isPrint && onChangeSeriesColors && (
+        <ExcalidrawColorDialog
+          open={Boolean(colorDialogTarget)}
+          color={colorDialogTarget?.color || '#00ac86'}
+          label={colorDialogTarget?.label || ''}
+          onClose={() => setColorDialogTarget(null)}
+          onApply={(nextColor) => {
+            if (colorDialogTarget?.key) {
+              onChangeSeriesColors({ ...seriesColors, [colorDialogTarget.key]: nextColor });
+            }
+          }}
+        />
       )}
     </div>
   );
@@ -410,6 +455,34 @@ export default function ConsumptionReport() {
   const [mobileTab, setMobileTab] = React.useState('config');
   const [exportingPdf, setExportingPdf] = React.useState(false);
   const reportContentRef = React.useRef(null);
+  const [seriesColors, setSeriesColors] = React.useState(() => {
+    try {
+      const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+      if (!fileKey) return {};
+      const raw = window.localStorage.getItem(`s4a_consumption_colors_${fileKey}`);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const handleChangeSeriesColors = React.useCallback((nextColors) => {
+    const clean = nextColors && typeof nextColors === 'object' && !Array.isArray(nextColors) ? nextColors : {};
+    setSeriesColors(clean);
+    try {
+      const fileKey = (TestAPI.getLoadedFileName && TestAPI.getLoadedFileName()) || '';
+      if (fileKey) {
+        if (Object.keys(clean).length === 0) {
+          window.localStorage.removeItem(`s4a_consumption_colors_${fileKey}`);
+        } else {
+          window.localStorage.setItem(`s4a_consumption_colors_${fileKey}`, JSON.stringify(clean));
+        }
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
 
   const handleExportPdf = async () => {
     if (exportingPdf || !reportContentRef.current) return;
@@ -1095,6 +1168,8 @@ export default function ConsumptionReport() {
                   currency={currency}
                   reportUnit={reportUnit}
                   height={340} // Spaced out for beautiful dashboard render
+                  seriesColors={seriesColors}
+                  onChangeSeriesColors={handleChangeSeriesColors}
                 />
               </div>
 
@@ -1276,6 +1351,7 @@ export default function ConsumptionReport() {
                     reportUnit={reportUnit}
                     height={420} // Compacted beautifully to fit alongside print title on page 1!
                     isPrint={true}
+                    seriesColors={seriesColors}
                   />
                 </div>
               ))}

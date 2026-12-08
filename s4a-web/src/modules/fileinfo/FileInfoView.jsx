@@ -24,7 +24,7 @@ const formatDateTime = (ms) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 
-function FileInfoView() {
+function FileInfoView({ onOpenDataStudio = null }) {
   const [fileInfo, setFileInfo] = React.useState(null);
 
   React.useEffect(() => {
@@ -58,10 +58,10 @@ function FileInfoView() {
     );
   }
 
-  return <FileInfoDetails fileInfo={fileInfo} />;
+  return <FileInfoDetails fileInfo={fileInfo} onOpenDataStudio={onOpenDataStudio} />;
 }
 
-export function FileInfoDetails({ fileInfo, showHeader = true }) {
+export function FileInfoDetails({ fileInfo, showHeader = true, onOpenDataStudio = null }) {
   const durationStr = (() => {
     if (!fileInfo.start || !fileInfo.stop) return '-';
     const diff = fileInfo.stop - fileInfo.start;
@@ -92,7 +92,22 @@ export function FileInfoDetails({ fileInfo, showHeader = true }) {
           <div className="card-content">
             <div className="property-item">
               <span className="property-label">{intl.get('FILE_NAME') || 'File Name'}</span>
-              <span className="property-value filename-highlight">{fileInfo.name}</span>
+              {onOpenDataStudio && !fileInfo.isStdb ? (
+                <button
+                  type="button"
+                  className="property-value filename-link-btn"
+                  onMouseDown={(e) => {
+                    if (e.shiftKey) e.preventDefault();
+                  }}
+                  onClick={(e) => {
+                    if (e.shiftKey) onOpenDataStudio();
+                  }}
+                >
+                  {fileInfo.name}
+                </button>
+              ) : (
+                <span className="property-value filename-highlight">{fileInfo.name}</span>
+              )}
             </div>
             <div className="property-item">
               <span className="property-label">{intl.get('FILEINFO_FORMAT_TYPE') || 'Format Type'}</span>

@@ -85,18 +85,17 @@ describe('AnalyzeTrendChart leak handle', () => {
       await waitFor(() => expect(TestAPI.getMeasurementData).toHaveBeenCalledTimes(2));
       const originalSecond = second.getAttribute('data-color');
 
-      // Open the reused Graphic View ColorPicker dialog and pick #1565c0
+      // Open the Excalidraw-style Color Picker dialog and pick #ef4444
       fireEvent.click(first);
-      const dialog = await screen.findByRole('dialog');
-      const cell = dialog.querySelector('.color-cell[data-value="#1565c0"]');
-      expect(cell).not.toBeNull();
-      fireEvent.mouseDown(cell);
+      const dialog = await screen.findByRole('dialog', { name: 'Color Picker' });
+      const swatch = within(dialog).getByRole('radio', { name: '#ef4444' });
+      fireEvent.click(swatch);
       fireEvent.click(within(dialog).getByRole('button', { name: 'OK' }));
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-      await waitFor(() => expect(first).toHaveAttribute('data-color', '#1565c0'));
+      await waitFor(() => expect(first).toHaveAttribute('data-color', '#ef4444'));
       expect(second).toHaveAttribute('data-color', originalSecond);
-      expect(container.querySelector('svg path[stroke="#1565c0"]')).toBeInTheDocument();
+      expect(container.querySelector('svg path[stroke="#ef4444"]')).toBeInTheDocument();
       expect(TestAPI.getMeasurementData).toHaveBeenCalledTimes(2);
 
       const serializer = vi.spyOn(XMLSerializer.prototype, 'serializeToString');
@@ -113,21 +112,21 @@ describe('AnalyzeTrendChart leak handle', () => {
       ctx.fill = vi.fn(() => dotColors.push(ctx.fillStyle));
       vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
       const canvas = await chartRef.current.exportToCanvas();
-      expect(serializer.mock.results[0].value).toContain('stroke="#1565c0"');
+      expect(serializer.mock.results[0].value).toContain('stroke="#ef4444"');
       expect(canvas.height).toBeGreaterThan(420 * 2);
       expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(['Same', 'Same']);
-      expect(dotColors).toEqual(['#1565c0', originalSecond]);
+      expect(dotColors).toEqual(['#ef4444', originalSecond]);
       expect(ctx.fillText.mock.calls.flat()).not.toContain('Reset colors');
 
       rerender(<ColorChart channelList={[duplicatedChannels[1], duplicatedChannels[0]]} />);
       await waitFor(() => expect(TestAPI.getMeasurementData).toHaveBeenCalledTimes(4));
-      expect(screen.getByLabelText('Curve color: Same (1)')).toHaveAttribute('data-color', '#1565c0');
-      expect(screen.getByLabelText('Curve color: Same (2)')).not.toHaveAttribute('data-color', '#1565c0');
+      expect(screen.getByLabelText('Curve color: Same (1)')).toHaveAttribute('data-color', '#ef4444');
+      expect(screen.getByLabelText('Curve color: Same (2)')).not.toHaveAttribute('data-color', '#ef4444');
 
       fireEvent.click(screen.getByRole('tab', { name: 'Stack Flow' }));
-      await waitFor(() => expect(container.querySelector('svg path[fill="#1565c0"]')).toBeInTheDocument());
+      await waitFor(() => expect(container.querySelector('svg path[fill="#ef4444"]')).toBeInTheDocument());
       fireEvent.click(screen.getByRole('tab', { name: 'Sorted Flow' }));
-      await waitFor(() => expect(container.querySelector('svg path[stroke="#1565c0"]')).toBeInTheDocument());
+      await waitFor(() => expect(container.querySelector('svg path[stroke="#ef4444"]')).toBeInTheDocument());
       fireEvent.click(screen.getByRole('tab', { name: 'Compare' }));
       await waitFor(() => expect(screen.queryByLabelText('Curve color: Same (1)')).not.toBeInTheDocument());
       const periodName = container.querySelector('.atc-legend-item').textContent;
@@ -139,7 +138,7 @@ describe('AnalyzeTrendChart leak handle', () => {
       fireEvent.click(screen.getByRole('tab', { name: 'Trend' }));
       await screen.findByLabelText('Curve color: Same (1)');
       fireEvent.click(screen.getByRole('button', { name: 'Reset colors' }));
-      expect(screen.getByLabelText('Curve color: Same (1)')).not.toHaveAttribute('data-color', '#1565c0');
+      expect(screen.getByLabelText('Curve color: Same (1)')).not.toHaveAttribute('data-color', '#ef4444');
       expect(screen.queryByRole('button', { name: 'Reset colors' })).not.toBeInTheDocument();
     });
 
@@ -203,13 +202,14 @@ describe('AnalyzeTrendChart leak handle', () => {
       render(<CompressorColorChart />);
       const colorBtn = await screen.findByLabelText('Curve color: Machine (1)');
       fireEvent.click(colorBtn);
-      const dialog = await screen.findByRole('dialog');
-      fireEvent.mouseDown(dialog.querySelector('.color-cell[data-value="#e64a19"]'));
+      const dialog = await screen.findByRole('dialog', { name: 'Color Picker' });
+      const hexBox = within(dialog).getByLabelText('Hex color');
+      fireEvent.change(hexBox, { target: { value: '#123abc' } });
       fireEvent.click(within(dialog).getByRole('button', { name: 'OK' }));
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      await waitFor(() => expect(screen.getByLabelText('Curve color: Machine (1)')).toHaveAttribute('data-color', '#e64a19'));
+      await waitFor(() => expect(screen.getByLabelText('Curve color: Machine (1)')).toHaveAttribute('data-color', '#123abc'));
       fireEvent.click(screen.getByRole('button', { name: 'A/kW → Flow' }));
-      await waitFor(() => expect(screen.getByLabelText('Curve color: Machine (1)')).toHaveAttribute('data-color', '#e64a19'));
+      await waitFor(() => expect(screen.getByLabelText('Curve color: Machine (1)')).toHaveAttribute('data-color', '#123abc'));
     });
   });
 

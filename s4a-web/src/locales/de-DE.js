@@ -21,6 +21,7 @@ export default {
   "OK": "OK",
   "DISPLAY_SETTING": "Anzeigeeinstellung",
   "COLOR": "Farbe",
+  "COLOR_PICKER": "Farbauswahl",
   "VISIBLE": "Sichtbar",
   "SET_AS_MAIN_YAXIS": "Als Haupt-Y-Achse festlegen",
   "RECENT_CSD_FILES": "Zuletzt geöffnete CSD-Dateien",

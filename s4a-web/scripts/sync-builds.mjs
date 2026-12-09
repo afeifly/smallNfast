@@ -13,9 +13,9 @@ const OWNER = 'afeifly';
 const REPO = 'smallNfast';
 const WORKFLOW_FILE = 's4a-windows-build.yml';
 
-// CLI args: node scripts/sync-builds.mjs [full|basic|all] [android|windows|macos|all]
+// CLI args: node scripts/sync-builds.mjs [full|basic|atlas|all] [android|windows|macos|all]
 const args = process.argv.slice(2).map(a => a.toLowerCase().replace(/^--/, ''));
-const targetFlavor = args.find(a => ['full', 'basic', 'all'].includes(a)) || 'all';
+const targetFlavor = args.find(a => ['full', 'basic', 'atlas', 'all'].includes(a)) || 'all';
 const targetPlatform = args.find(a => ['android', 'apk', 'windows', 'macos', 'mac', 'win'].includes(a)) || 'all';
 
 const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
@@ -29,25 +29,32 @@ export function selectArtifacts(artifacts, flavor, platform) {
   const platforms = platform === 'all' ? ['windows', 'macos', 'android'] : [
     ({ win: 'windows', mac: 'macos', apk: 'android' })[platform] || platform
   ];
-  const flavors = flavor === 'all' ? ['full', 'basic'] : [flavor];
+  const flavors = flavor === 'all' ? ['full', 'basic', 'atlas'] : [flavor];
+  const prefixForMode = (mode) => (
+    mode === 'atlas' ? 'atlas_basic'
+      : mode === 'basic' ? 's4a_basic'
+        : 's4a'
+  );
   const expected = new Set(flavors.flatMap(mode => platforms.map(os => {
     const name = os === 'windows' ? 'window' : os === 'macos' ? 'mac' : os;
-    return `s4a_${mode === 'basic' ? 'basic_' : ''}${name}.zip`;
+    return `${prefixForMode(mode)}_${name}.zip`;
   })));
   const selected = new Map();
 
   for (const artifact of artifacts) {
     if (artifact.expired) continue;
     const name = artifact.name.toLowerCase();
-    const isBasic = name.includes('basic');
+    const isAtlas = name.includes('atlas');
+    const isBasic = !isAtlas && name.includes('basic');
+    const detectedFlavor = isAtlas ? 'atlas' : isBasic ? 'basic' : 'full';
     const os = name.includes('windows') || name.includes('exe') ? 'window'
       : name.includes('macos') || name.includes('dmg') ? 'mac'
         : name.includes('android') || name.includes('apk') ? 'android' : null;
     if (!os) continue;
-    const filename = `s4a_${isBasic ? 'basic_' : ''}${os}.zip`;
+    const filename = `${prefixForMode(detectedFlavor)}_${os}.zip`;
     if (!expected.has(filename)) continue;
     if (selected.has(filename)) throw new Error(`Multiple artifacts match ${filename}`);
-    selected.set(filename, { artifact, filename, isBasic });
+    selected.set(filename, { artifact, filename, flavor: detectedFlavor, isBasic, isAtlas });
   }
 
   const missing = [...expected].filter(filename => !selected.has(filename));
@@ -162,7 +169,7 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's4a-sync-'));
 
   try {
-    for (const { artifact, filename: targetPublicFile, isBasic } of selectedArtifacts) {
+    for (const { artifact, filename: targetPublicFile, isBasic, isAtlas } of selectedArtifacts) {
       const artName = artifact.name;
       const sizeMb = (artifact.size_in_bytes / 1024 / 1024).toFixed(2);
 
@@ -193,7 +200,11 @@ async function main() {
 
       // If it's an APK, also save the raw .apk directly for instant Android install without unzipping
       if (extractedFiles[0].endsWith('.apk')) {
-        const rawApkTarget = isBasic ? 's4a_app_basic.apk' : 's4a_app.apk';
+        const rawApkTarget = isAtlas
+          ? 'atlas_app_basic.apk'
+          : isBasic
+            ? 's4a_app_basic.apk'
+            : 's4a_app.apk';
         fs.copyFileSync(innerFile, path.join(publicDir, rawApkTarget));
         console.log(`[sync:builds] -> Updated direct APK public/${rawApkTarget}`);
       }

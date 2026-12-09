@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Build Mode (all = full and basic)"
+        description: "Build Mode (all = full, basic, and atlas)"
         required: true
         default: "all"
         type: choice
@@ -12,6 +12,7 @@ on:
           - all
           - full
           - basic
+          - atlas
   push:
     branches: [main, s4a-local]
     paths:
@@ -74,8 +75,10 @@ jobs:
             echo 'modes=["full"]' >> $GITHUB_OUTPUT
           elif [ "$INPUT_MODE" = "basic" ]; then
             echo 'modes=["basic"]' >> $GITHUB_OUTPUT
+          elif [ "$INPUT_MODE" = "atlas" ]; then
+            echo 'modes=["atlas"]' >> $GITHUB_OUTPUT
           else
-            echo 'modes=["full","basic"]' >> $GITHUB_OUTPUT
+            echo 'modes=["full","basic","atlas"]' >> $GITHUB_OUTPUT
           fi
 
   build-windows:
@@ -137,7 +140,9 @@ jobs:
           echo "Packaging Windows EXE for version $VERSION ($MODE mode)"
 
           EXE_PATH=""
-          if [ -f "src-tauri/target/release/s4a-app.exe" ]; then
+          if [ "$MODE" = "atlas" ] && [ -f "src-tauri/target/release/atlas-app.exe" ]; then
+            EXE_PATH="src-tauri/target/release/atlas-app.exe"
+          elif [ -f "src-tauri/target/release/s4a-app.exe" ]; then
             EXE_PATH="src-tauri/target/release/s4a-app.exe"
           elif [ -f "src-tauri/target/release/app.exe" ]; then
             EXE_PATH="src-tauri/target/release/app.exe"
@@ -148,7 +153,11 @@ jobs:
           fi
 
           mkdir -p dist-packages
-          DEST_NAME="s4a-app_${VERSION}_${MODE}_x64.exe"
+          if [ "$MODE" = "atlas" ]; then
+            DEST_NAME="atlas-app_${VERSION}_basic_x64.exe"
+          else
+            DEST_NAME="s4a-app_${VERSION}_${MODE}_x64.exe"
+          fi
           cp "$EXE_PATH" "dist-packages/$DEST_NAME"
           echo "Created dist-packages/$DEST_NAME"
           ls -lh dist-packages/
@@ -157,7 +166,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: S4A-Windows-EXE-${{ matrix.mode }}
-          path: s4a-web/dist-packages/s4a-app_*_${{ matrix.mode }}_x64.exe
+          path: s4a-web/dist-packages/*.exe
           if-no-files-found: error
 
   build-macos:
@@ -215,7 +224,11 @@ jobs:
           echo "Packaging macOS DMG for version $VERSION ($MODE mode)"
           mkdir -p dist-packages
           DMG_SRC=$(ls src-tauri/target/release/bundle/dmg/*.dmg 2>/dev/null | head -n 1)
-          DEST_NAME="s4a-app_${VERSION}_${MODE}.dmg"
+          if [ "$MODE" = "atlas" ]; then
+            DEST_NAME="atlas-app_${VERSION}_basic.dmg"
+          else
+            DEST_NAME="s4a-app_${VERSION}_${MODE}.dmg"
+          fi
           cp "$DMG_SRC" "dist-packages/$DEST_NAME"
           echo "Created dist-packages/$DEST_NAME"
           ls -lh dist-packages/
@@ -224,7 +237,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: S4A-macOS-DMG-${{ matrix.mode }}
-          path: s4a-web/dist-packages/s4a-app_*_${{ matrix.mode }}.dmg
+          path: s4a-web/dist-packages/*.dmg
           if-no-files-found: error
 
   build-android:
@@ -294,8 +307,14 @@ jobs:
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
-          VITE_BUILD_MODE: ${{ matrix.mode }}
-        run: npm run tauri:android:build:debug
+          VITE_BUILD_MODE: ${{ matrix.mode == 'atlas' && 'basic' || matrix.mode }}
+          VITE_OEM: ${{ matrix.mode == 'atlas' && 'atlas' || 'suto' }}
+        run: |
+          if [ "${{ matrix.mode }}" = "atlas" ]; then
+            npm run tauri:android:build:atlas:debug
+          else
+            npm run tauri:android:build:debug
+          fi
 
       - name: Package Android APK [${{ matrix.mode }}]
         run: |
@@ -304,7 +323,11 @@ jobs:
           echo "Packaging Android APK for version $VERSION ($MODE mode)"
           mkdir -p dist-packages
           APK_SRC=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          DEST_NAME="s4a-app_${VERSION}_${MODE}.apk"
+          if [ "$MODE" = "atlas" ]; then
+            DEST_NAME="atlas-app_${VERSION}_basic.apk"
+          else
+            DEST_NAME="s4a-app_${VERSION}_${MODE}.apk"
+          fi
           cp "$APK_SRC" "dist-packages/$DEST_NAME"
           echo "Created dist-packages/$DEST_NAME"
           ls -lh dist-packages/
@@ -313,11 +336,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: S4A-Android-APK-${{ matrix.mode }}
-          path: s4a-web/dist-packages/s4a-app_*_${{ matrix.mode }}.apk
+          path: s4a-web/dist-packages/*.apk
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release (6 Packages)
+    name: Publish GitHub Release (9 Packages)
     needs: [check-version, build-windows, build-macos, build-android]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
@@ -333,14 +356,14 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Collect 6 Final Packages
+      - name: Collect 9 Final Packages
         run: |
           mkdir -p final-packages
           find release-artifacts -type f \( -name "*.exe" -o -name "*.dmg" -o -name "*.apk" \) -exec cp {} final-packages/ \;
-          echo "=== 6 Packages ready for release ==="
+          echo "=== 9 Packages ready for release ==="
           ls -lh final-packages/
 
-      - name: Upload 6 Packages to GitHub Release
+      - name: Upload 9 Packages to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: final-packages/*

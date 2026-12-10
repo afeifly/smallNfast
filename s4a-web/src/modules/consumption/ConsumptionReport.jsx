@@ -5,6 +5,7 @@ import 'react-datepicker/dist/react-datepicker.css';
 import intl from 'react-intl-universal';
 import TestAPI from '../../api/TestAPI';
 import { runReport } from './ConsumptionEngine';
+import { formatChannelValue } from '../../util/resolution';
 import { exportReportToPdf } from '../../util/reportPdfExport.js';
 import ResizableSidebar from '../../components/ResizableSidebar.jsx';
 import ExcalidrawColorDialog from '../../components/color/ExcalidrawColorDialog.jsx';
@@ -122,6 +123,12 @@ const formatDateRange = (startMs, endMs) => {
   const startStr = formatDateTime(startMs);
   const endStr = formatDateTime(Math.max(startMs, endMs - 1));
   return `${startStr} – ${endStr}`;
+};
+
+const formatTableConsumption = (val, resolution) => {
+  if (val === null || val === undefined || isNaN(val)) return '-';
+  const res = typeof resolution === 'number' ? Math.max(0, Math.min(6, resolution)) : 2;
+  return val.toLocaleString(undefined, { minimumFractionDigits: res, maximumFractionDigits: res });
 };
 
 // ── Reusable sub-component to draw the D3 chart dynamically ──
@@ -286,13 +293,15 @@ function ConsumptionChart({
         const name = col ? col.label : seriesKey;
         const val = d[1] - d[0];
         const cost = val * costPerUnit;
+        const consStr = formatChannelValue(val, col?.resolution ?? 2);
+        const unitStr = col?.unit || reportUnit;
 
         d3.select(tooltipRef.current)
           .style('opacity', 1)
           .html(`
             <div class="tooltip-title">${d.data.label}</div>
             <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_CHANNEL') || 'Channel:'}</span> <span>${name}</span></div>
-            <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_CONS') || 'Cons.:'}</span> <span>${val.toFixed(2)} ${reportUnit}</span></div>
+            <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_CONS') || 'Cons.:'}</span> <span>${consStr} ${unitStr}</span></div>
             <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_COST') || 'Cost:'}</span> <span>${currency} ${cost.toFixed(2)}</span></div>
           `);
         d3.select(this).attr('opacity', 0.85);
@@ -325,13 +334,15 @@ function ConsumptionChart({
           const name = col ? col.label : (intl.get('CONS_MAIN_CHANNEL') || 'Main Channel');
           const val = d[mainKey];
           const cost = val * costPerUnit;
+          const consStr = formatChannelValue(val, col?.resolution ?? 2);
+          const unitStr = col?.unit || reportUnit;
 
           d3.select(tooltipRef.current)
             .style('opacity', 1)
             .html(`
               <div class="tooltip-title">${d.label}</div>
               <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_MAIN_CH') || 'Main Ch:'}</span> <span>${name}</span></div>
-              <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_CONS') || 'Cons.:'}</span> <span>${val.toFixed(2)} ${reportUnit}</span></div>
+              <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_CONS') || 'Cons.:'}</span> <span>${consStr} ${unitStr}</span></div>
               <div class="tooltip-row"><span>${intl.get('CONS_TOOLTIP_COST') || 'Cost:'}</span> <span>${currency} ${cost.toFixed(2)}</span></div>
             `);
           d3.select(this).attr('opacity', 0.85);
@@ -1246,9 +1257,7 @@ export default function ConsumptionReport() {
                                 const isSplit = col.key === lastSubKey;
                                 return (
                                   <td key={col.key} className={isSplit ? 'split-col' : ''}>
-                                    {val !== null && val !== undefined
-                                      ? val.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 3 })
-                                      : '-'}
+                                    {formatTableConsumption(val, col.resolution)}
                                   </td>
                                 );
                               })}
@@ -1267,9 +1276,7 @@ export default function ConsumptionReport() {
                               const isSplit = col.key === lastSubKey;
                               return (
                                 <td key={col.key} className={isSplit ? 'split-col' : ''}>
-                                  {val !== null && val !== undefined
-                                    ? val.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })
-                                    : '-'}
+                                  {formatTableConsumption(val, col.resolution)}
                                 </td>
                               );
                             });
@@ -1425,9 +1432,7 @@ export default function ConsumptionReport() {
                             const isSplit = col.key === lastSubKey;
                             return (
                               <td key={col.key} className={isSplit ? 'split-col' : ''}>
-                                {val !== null && val !== undefined
-                                  ? val.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 3 })
-                                  : '-'}
+                                {formatTableConsumption(val, col.resolution)}
                               </td>
                             );
                           })}
@@ -1446,9 +1451,7 @@ export default function ConsumptionReport() {
                           const isSplit = col.key === lastSubKey;
                           return (
                             <td key={col.key} className={isSplit ? 'split-col' : ''}>
-                              {val !== null && val !== undefined
-                                ? val.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })
-                                : '-'}
+                              {formatTableConsumption(val, col.resolution)}
                             </td>
                           );
                         });

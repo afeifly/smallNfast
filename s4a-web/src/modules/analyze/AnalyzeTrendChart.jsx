@@ -18,6 +18,7 @@
 
 import React, { useState, useEffect, useRef, useMemo, useCallback, useImperativeHandle, forwardRef } from 'react';
 import * as d3 from 'd3';
+import { formatChannelValue, getDefaultUnitResolution, resolveChannelResolution } from '../../util/resolution';
 import intl from 'react-intl-universal';
 import TestAPI from '../../api/TestAPI';
 import ExcalidrawColorDialog from '../../components/color/ExcalidrawColorDialog.jsx';
@@ -450,6 +451,9 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
                 colorChannelId: ch.channel_id,
                 name: ch.full_channel_name || ch.logic_channel_description || `Channel ${ch.channel_id}`,
                 color: SERIES_COLORS[loaded.length % SERIES_COLORS.length],
+                resolution: srcUnit === flowUnit
+                  ? resolveChannelResolution({ unit: ch.unit ?? ch.unit_in_ascii, unit_index: ch.unit_index, resolution: ch.resolution })
+                  : getDefaultUnitResolution(flowUnit),
                 points: conv,
               });
             }
@@ -475,6 +479,9 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
                 color: '#0f172a',
                 dashed: false,
                 isSystem: true,
+                resolution: srcUnit === flowUnit
+                  ? resolveChannelResolution({ unit: sysCh?.unit ?? sysCh?.unit_in_ascii, unit_index: sysCh?.unit_index, resolution: sysCh?.resolution })
+                  : getDefaultUnitResolution(flowUnit),
                 points: conv,
               });
             }
@@ -515,6 +522,11 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
                   colorChannelId: inputId,
                   name: comp.Description || `Compressor ${i + 1}`,
                   color: SERIES_COLORS[(loaded.length) % SERIES_COLORS.length],
+                  resolution: forceFlow
+                    ? (useAssignedFlow && (chMeta?.unit_in_ascii || comp.flowChannelUnit || flowUnit) === flowUnit
+                      ? resolveChannelResolution({ unit: chMeta?.unit ?? chMeta?.unit_in_ascii, unit_index: chMeta?.unit_index, resolution: chMeta?.resolution })
+                      : getDefaultUnitResolution(flowUnit))
+                    : resolveChannelResolution({ unit: chMeta?.unit ?? chMeta?.unit_in_ascii, unit_index: chMeta?.unit_index, resolution: chMeta?.resolution }),
                   points: mapped,
                 });
               }
@@ -706,7 +718,7 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
         if (!s.points.length) continue;
         const idx = d3.bisector((d) => d.t).center(s.points, xVal);
         const pt = s.points[Math.max(0, Math.min(s.points.length - 1, idx))];
-        if (pt) items.push({ name: s.name, color: s.color, value: pt.v });
+        if (pt) items.push({ name: s.name, color: s.color, value: pt.v, resolution: s.resolution });
       }
       setHoverInfo({ px, label: formatDateTime(xVal), items });
     } else {
@@ -714,7 +726,7 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
         if (!s.points.length) continue;
         const idx = d3.bisector((d) => d.h).center(s.points, xVal);
         const pt = s.points[Math.max(0, Math.min(s.points.length - 1, idx))];
-        if (pt) items.push({ name: s.name, color: s.color, value: pt.v });
+        if (pt) items.push({ name: s.name, color: s.color, value: pt.v, resolution: s.resolution });
       }
       setHoverInfo({ px, label: `${xVal.toFixed(1)} h`, items });
     }
@@ -809,7 +821,11 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
   const leakHandleY = leakY == null ? 0 : Math.max(-margin.top + 8, Math.min(plotH + margin.bottom - 38, leakY - 15));
   const leakLabel = intl.get('GV_DEFINE_LEAKAGE') || 'Leakage Baseline';
   const leakHandleLabel = intl.get('COMP_LEAK_HANDLE') || 'Leak';
-  const leakValue = `${Number(leakThreshold).toFixed(2)} ${flowUnit}`;
+  const flowDisplayRes = useMemo(() => {
+    const flowResList = (rawSeries || []).map((s) => s.resolution).filter((r) => typeof r === 'number');
+    return isFlowYAxis && flowResList.length > 0 ? Math.max(...flowResList) : getDefaultUnitResolution(flowUnit);
+  }, [rawSeries, isFlowYAxis, flowUnit]);
+  const leakValue = `${formatChannelValue(Number(leakThreshold), flowDisplayRes)} ${flowUnit}`;
 
   return (
     <div className={`table-card atc-card ${expanded ? 'atc-expanded' : ''}`}>
@@ -1241,7 +1257,7 @@ const AnalyzeTrendChart = forwardRef(function AnalyzeTrendChart({
                 <span className="atc-legend-dot" style={{ backgroundColor: it.color }} />
                 <span className="atc-tooltip-name">{it.name}</span>
                 <span className="mono-num" style={{ fontWeight: 700 }}>
-                  {it.value.toFixed(2)} {yAxisUnit}
+                  {formatChannelValue(it.value, it.resolution ?? 2)} {yAxisUnit}
                 </span>
               </div>
             ))}

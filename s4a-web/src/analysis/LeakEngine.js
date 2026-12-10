@@ -27,6 +27,19 @@ import {
   isEnergyUnit,
 } from './MeasurementUnit.js';
 import { calculateFlowBasedOnCurrent, calculateFlowBasedOnPower } from './VFConst.js';
+import { getDefaultUnitResolution, resolveChannelResolution } from '../util/resolution.js';
+
+function resolveFlowDisplayResolution(ch, targetFlowUnit) {
+  const srcUnit = ch?.unit_in_ascii || targetFlowUnit;
+  if (srcUnit === targetFlowUnit) {
+    return resolveChannelResolution({
+      unit: ch?.unit ?? ch?.unit_in_ascii,
+      unit_index: ch?.unit_index,
+      resolution: ch?.resolution,
+    });
+  }
+  return getDefaultUnitResolution(targetFlowUnit);
+}
 
 // ── Analyze type constants (aligned with CAA LeakStatistics.java) ────────────
 
@@ -1014,6 +1027,7 @@ export function analyzeFlowChannels(flowChannels, channelDataMap, sampleInterval
       sourceUnit: srcUnit,
       flowUnit: targetFlowUnit,
       consumptionUnit,
+      resolution: resolveFlowDisplayResolution(ch, targetFlowUnit),
       validHours: chHours,
       averageFlow: validSec > 0 ? (sumSrcSec / validSec) * flowRatio : 0,
       maxFlow: count > 0 ? maxVal * flowRatio : 0,
@@ -1058,6 +1072,7 @@ export function analyzeFlowChannels(flowChannels, channelDataMap, sampleInterval
   return {
     flowUnit: targetFlowUnit,
     consumptionUnit,
+    flowResolution: perChannel.length > 0 ? Math.max(...perChannel.map((c) => c.resolution)) : getDefaultUnitResolution(targetFlowUnit),
     validHours: maxValidHours,
     averageFlow,
     maxFlow: simultaneousMaxFlow,
@@ -1340,6 +1355,7 @@ export function createStreamingAnalyzer(config = {}) {
           sourceUnit: fa.srcUnit,
           flowUnit: targetFlowUnit,
           consumptionUnit,
+          resolution: resolveFlowDisplayResolution(fa.ch, targetFlowUnit),
           validHours: chHours,
           averageFlow: fa.validSec > 0 ? (fa.sumSrcSec / fa.validSec) * fa.flowRatio : 0,
           maxFlow: fa.count > 0 ? fa.maxVal * fa.flowRatio : 0,
@@ -1382,6 +1398,7 @@ export function createStreamingAnalyzer(config = {}) {
         flowReport: {
           flowUnit: targetFlowUnit,
           consumptionUnit,
+          flowResolution: perChannel.length > 0 ? Math.max(...perChannel.map((c) => c.resolution)) : getDefaultUnitResolution(targetFlowUnit),
           validHours: maxValidHours,
           averageFlow,
           maxFlow: flowSimultaneousMax === -Infinity ? 0 : flowSimultaneousMax,

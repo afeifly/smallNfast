@@ -25,7 +25,7 @@ export function getDefaultUnitResolution(unit = '', unitIndex = null) {
   // Consumption / Counter units -> 0 decimals
   if (
     (typeof unitIndex === 'number' && [24, 25, 26, 27, 28, 29, 47].includes(unitIndex)) ||
-    ['m³', 'm3', 'l', 'cf', 'nm³', 'nm3', 'nl', 'ncf', 'kg', 'gal', 'wh', 'vah', 'pcs', 'count'].includes(u) ||
+    ['m³', 'm3', 'l', 'cf', 'nm³', 'nm3', 'nl', 'ncf', 'kg', 'gal', 'wh', 'kwh', 'mwh', 'vah', 'pcs', 'count'].includes(u) ||
     u.startsWith('m³ ') || u.startsWith('m3 ')
   ) {
     return 0;

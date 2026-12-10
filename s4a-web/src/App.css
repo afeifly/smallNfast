@@ -590,22 +590,6 @@
   flex: 1;
 }
 
-.landing-cta-monitor {
-  background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%);
-}
-
-.landing-cta-monitor:hover {
-  background: linear-gradient(135deg, #0369a1 0%, #075985 100%);
-}
-
-.landing-cta-processscape {
-  background: linear-gradient(135deg, #00ac86 0%, #008f6e 100%);
-}
-
-.landing-cta-processscape:hover {
-  background: linear-gradient(135deg, #008f6e 0%, #007358 100%);
-}
-
 .header-home-btn {
   display: inline-flex;
   align-items: center;
@@ -753,7 +737,7 @@ button.header-mode-indicator.processscape.active::after {
 .landing-cta-btn:hover {
   transform: translateY(-2px);
   box-shadow: 0 12px 24px rgba(0, 172, 134, 0.35);
-  background-color: #009674;
+  background: #009674;
 }
 
 .landing-cta-btn:active {

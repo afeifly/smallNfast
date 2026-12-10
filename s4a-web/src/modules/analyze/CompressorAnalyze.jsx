@@ -19,6 +19,7 @@ import 'react-datepicker/dist/react-datepicker.css';
 import intl from 'react-intl-universal';
 import TestAPI from '../../api/TestAPI';
 import { getBrandConfig } from '../../util/brand';
+import { getDefaultUnitResolution, resolveChannelResolution } from '../../util/resolution';
 import {
   COMPRESSOR_TYPE_LOAD_UNLOAD,
   COMPRESSOR_TYPE_VARIABLE_FREQUENCY,
@@ -119,7 +120,7 @@ const fmt = (n, decimals = 1) => {
 const fmtHrs = (h) => fmt(h, 1) + ' h';
 const fmtKwh = (k) => fmt(k, 1) + ' kWh';
 const fmtPct = (p) => (p * 100).toFixed(1) + '%';
-const fmtFlow = (v) => fmt(v, 2);
+const fmtFlow = (v, res = 2) => fmt(v, typeof res === 'number' ? Math.max(0, Math.min(6, res)) : 2);
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
 const formatDateTime = (ms) => {
@@ -550,26 +551,28 @@ export default function CompressorAnalyze() {
           `Total Cost (${currency})`, `1-Yr Cost (${currency})`,
         ]];
         (flowReport.channels || []).forEach((ch) => {
+          const chRes = typeof ch.resolution === 'number' ? ch.resolution : 2;
           rows.push([
             ch.name || '',
             ch.sourceUnit || '',
             (ch.validHours ?? 0).toFixed(2),
-            (ch.averageFlow ?? 0).toFixed(2),
-            (ch.maxFlow ?? 0).toFixed(2),
-            (ch.minFlow ?? 0).toFixed(2),
+            (ch.averageFlow ?? 0).toFixed(chRes),
+            (ch.maxFlow ?? 0).toFixed(chRes),
+            (ch.minFlow ?? 0).toFixed(chRes),
             (ch.totalAirDelivery ?? 0).toFixed(2),
             (ch.totalAirDeliveryOneYear ?? 0).toFixed(2),
             (ch.totalCost ?? 0).toFixed(2),
             (ch.totalCostOneYear ?? 0).toFixed(2),
           ]);
         });
+        const totalFlowRes = typeof flowReport.flowResolution === 'number' ? flowReport.flowResolution : 2;
         rows.push([
           'Total',
           '',
           (flowReport.validHours ?? 0).toFixed(2),
-          (flowReport.averageFlow ?? 0).toFixed(2),
-          (flowReport.maxFlow ?? 0).toFixed(2),
-          (flowReport.minFlow ?? 0).toFixed(2),
+          (flowReport.averageFlow ?? 0).toFixed(totalFlowRes),
+          (flowReport.maxFlow ?? 0).toFixed(totalFlowRes),
+          (flowReport.minFlow ?? 0).toFixed(totalFlowRes),
           (flowReport.totalAirDelivery ?? 0).toFixed(2),
           (flowReport.totalAirDeliveryOneYear ?? 0).toFixed(2),
           (flowReport.totalCost ?? 0).toFixed(2),
@@ -1369,17 +1372,17 @@ export default function CompressorAnalyze() {
         {p?.available && (
           <tr style={{ borderTop: '1.5px solid #cbd5e1' }}>
             <td><strong>{intl.get('COMP_MAX_PRESSURE') || 'Max Pressure'}</strong></td>
-            <td className="mono-num">{p.unitMismatch ? unitWarn : `${fmt(p.max, 2)} ${p.unit}`}</td>
+            <td className="mono-num">{p.unitMismatch ? unitWarn : `${fmt(p.max, getDefaultUnitResolution(p.unit))} ${p.unit}`}</td>
             <td><strong>{intl.get('COMP_MIN_PRESSURE') || 'Min Pressure'}</strong></td>
-            <td className="mono-num">{p.unitMismatch ? unitWarn : `${fmt(p.min, 2)} ${p.unit}`}</td>
+            <td className="mono-num">{p.unitMismatch ? unitWarn : `${fmt(p.min, getDefaultUnitResolution(p.unit))} ${p.unit}`}</td>
           </tr>
         )}
         {d?.available && (
           <tr style={!p?.available ? { borderTop: '1.5px solid #cbd5e1' } : undefined}>
             <td><strong>{intl.get('COMP_MAX_DEWPOINT') || 'Max Dew Point'}</strong></td>
-            <td className="mono-num">{d.unitMismatch ? unitWarn : `${fmt(d.max, 2)} ${d.unit}`}</td>
+            <td className="mono-num">{d.unitMismatch ? unitWarn : `${fmt(d.max, getDefaultUnitResolution(d.unit))} ${d.unit}`}</td>
             <td><strong>{intl.get('COMP_MIN_DEWPOINT') || 'Min Dew Point'}</strong></td>
-            <td className="mono-num">{d.unitMismatch ? unitWarn : `${fmt(d.min, 2)} ${d.unit}`}</td>
+            <td className="mono-num">{d.unitMismatch ? unitWarn : `${fmt(d.min, getDefaultUnitResolution(d.unit))} ${d.unit}`}</td>
           </tr>
         )}
       </>
@@ -1487,6 +1490,34 @@ export default function CompressorAnalyze() {
       : (intl.get('COMP_REPORT_SUBTITLE') || 'System analysis details and efficiency statistics');
 
   const selectedComps = compressors.filter((c) => c.Selected);
+
+  const flowDisplayRes = (() => {
+    if (flowReport && typeof flowReport.flowResolution === 'number') {
+      return flowReport.flowResolution;
+    }
+    const sysCh = systemFlowChannelId != null
+      ? allChannels.find((c) => c.channel_id === systemFlowChannelId)
+      : null;
+    if (sysCh && (sysCh.unit_in_ascii || airDeliveryUnit) === airDeliveryUnit) {
+      return resolveChannelResolution({
+        unit: sysCh.unit ?? sysCh.unit_in_ascii,
+        unit_index: sysCh.unit_index,
+        resolution: sysCh.resolution,
+      });
+    }
+    const compFlowResolutions = selectedComps
+      .map((comp) => (comp.flowChannelId != null ? allChannels.find((c) => c.channel_id === comp.flowChannelId) : null))
+      .filter((ch) => ch && (ch.unit_in_ascii || airDeliveryUnit) === airDeliveryUnit)
+      .map((ch) => resolveChannelResolution({
+        unit: ch.unit ?? ch.unit_in_ascii,
+        unit_index: ch.unit_index,
+        resolution: ch.resolution,
+      }));
+    if (compFlowResolutions.length > 0) {
+      return Math.max(...compFlowResolutions);
+    }
+    return getDefaultUnitResolution(airDeliveryUnit);
+  })();
 
   const hasFlowChannels = flowChannels.length > 0;
   const canRunFlow = hasFlowChannels;
@@ -2107,7 +2138,7 @@ export default function CompressorAnalyze() {
                     <div className="metric-icon-wrap info"><Icons.Clock /></div>
                     <div className="metric-info">
                       <span className="metric-label">{intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'}</span>
-                      <span className="metric-value mono-num">{fmtFlow(flowReport.averageFlow)} {flowReport.flowUnit}</span>
+                      <span className="metric-value mono-num">{fmtFlow(flowReport.averageFlow, flowReport.flowResolution)} {flowReport.flowUnit}</span>
                     </div>
                   </div>
                   <div className="metric-card">
@@ -2128,13 +2159,13 @@ export default function CompressorAnalyze() {
                       <tbody>
                         <tr>
                           <td><strong>{intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(flowReport.averageFlow)} {flowReport.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.averageFlow, flowReport.flowResolution)} {flowReport.flowUnit}</td>
                           <td><strong>{intl.get('COMP_MAX_FLOW') || 'Max Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(flowReport.maxFlow)} {flowReport.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.maxFlow, flowReport.flowResolution)} {flowReport.flowUnit}</td>
                         </tr>
                         <tr>
                           <td><strong>{intl.get('COMP_MIN_FLOW') || 'Min Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(flowReport.minFlow)} {flowReport.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.minFlow, flowReport.flowResolution)} {flowReport.flowUnit}</td>
                           <td><strong>{intl.get('COMP_VALID_RECORD_TIME') || 'Valid Record Time'}</strong></td>
                           <td className="mono-num">{fmtHrs(flowReport.validHours)}</td>
                         </tr>
@@ -2159,7 +2190,7 @@ export default function CompressorAnalyze() {
                         <tr style={{ borderTop: '1.5px solid #cbd5e1' }}>
                           <td><strong>{intl.get('COMP_AVERAGE_LEAKAGE') || 'Average Leakage'}</strong></td>
                           <td className="mono-num">
-                            {flowReport.hasLeakBaseline ? `${fmtFlow(flowReport.averageLeakage)} ${flowReport.flowUnit}` : NO_LEAK_DASH}
+                            {flowReport.hasLeakBaseline ? `${fmtFlow(flowReport.averageLeakage, flowReport.flowResolution)} ${flowReport.flowUnit}` : NO_LEAK_DASH}
                           </td>
                           <td><strong>{intl.get('COMP_TOTAL_LEAKAGE') || 'Total Leakage'}</strong></td>
                           <td className="mono-num">
@@ -2217,9 +2248,9 @@ export default function CompressorAnalyze() {
                           <tr key={ch.channelId}>
                             <td><strong>{ch.name}</strong></td>
                             <td className="mono-num">{fmtHrs(ch.validHours)}</td>
-                            <td className="mono-num">{fmtFlow(ch.averageFlow)}</td>
-                            <td className="mono-num">{fmtFlow(ch.maxFlow)}</td>
-                            <td className="mono-num">{fmtFlow(ch.minFlow)}</td>
+                            <td className="mono-num">{fmtFlow(ch.averageFlow, ch.resolution)}</td>
+                            <td className="mono-num">{fmtFlow(ch.maxFlow, ch.resolution)}</td>
+                            <td className="mono-num">{fmtFlow(ch.minFlow, ch.resolution)}</td>
                             <td className="mono-num">{fmt(ch.totalAirDelivery, 1)}</td>
                             <td className="mono-num">{fmt(ch.totalAirDeliveryOneYear, 0)}</td>
                             <td className="mono-num">{fmtCost(ch.totalCost)}</td>
@@ -2231,9 +2262,9 @@ export default function CompressorAnalyze() {
                         <tr className="footer-total-row">
                           <td><strong>{intl.get('COMP_TOTAL') || 'Total'}</strong></td>
                           <td className="mono-num">{fmtHrs(flowReport.validHours)}</td>
-                          <td className="mono-num">{fmtFlow(flowReport.averageFlow)}</td>
-                          <td className="mono-num">{fmtFlow(flowReport.maxFlow)}</td>
-                          <td className="mono-num">{fmtFlow(flowReport.minFlow)}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.averageFlow, flowReport.flowResolution)}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.maxFlow, flowReport.flowResolution)}</td>
+                          <td className="mono-num">{fmtFlow(flowReport.minFlow, flowReport.flowResolution)}</td>
                           <td className="mono-num">{fmt(flowReport.totalAirDelivery, 1)}</td>
                           <td className="mono-num">{fmt(flowReport.totalAirDeliveryOneYear, 0)}</td>
                           <td className="mono-num">{fmtCost(flowReport.totalCost)}</td>
@@ -2356,18 +2387,18 @@ export default function CompressorAnalyze() {
                           <tr>
                             <td><strong>{intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'}</strong></td>
                             <td>
-                              <span className="yx-primary">{fmtFlow(systemComparison.measuredAverageFlow)}</span>
-                              <span className="yx-secondary">({fmtFlow(systemComparison.compressorAverageFlow)}) {systemComparison.flowUnit}</span>
+                              <span className="yx-primary">{fmtFlow(systemComparison.measuredAverageFlow, flowDisplayRes)}</span>
+                              <span className="yx-secondary">({fmtFlow(systemComparison.compressorAverageFlow, flowDisplayRes)}) {systemComparison.flowUnit}</span>
                             </td>
                             <td><strong>{intl.get('COMP_MAX_FLOW') || 'Max Flow'}</strong></td>
                             <td>
-                              <span className="yx-primary">{fmtFlow(systemComparison.measuredMaxFlow)}</span>
-                              <span className="yx-secondary">({fmtFlow(systemComparison.compressorMaxFlow)}) {systemComparison.flowUnit}</span>
+                              <span className="yx-primary">{fmtFlow(systemComparison.measuredMaxFlow, flowDisplayRes)}</span>
+                              <span className="yx-secondary">({fmtFlow(systemComparison.compressorMaxFlow, flowDisplayRes)}) {systemComparison.flowUnit}</span>
                             </td>
                           </tr>
                           <tr>
                             <td><strong>{intl.get('COMP_MIN_FLOW') || 'Min Flow'}</strong></td>
-                            <td className="mono-num">{fmtFlow(systemComparison.measuredMinFlow)} {systemComparison.flowUnit}</td>
+                            <td className="mono-num">{fmtFlow(systemComparison.measuredMinFlow, flowDisplayRes)} {systemComparison.flowUnit}</td>
                             <td><strong>{intl.get('COMP_VALID_RECORD_TIME') || 'Valid Record Time'}</strong></td>
                             <td className="mono-num">{fmtHrs(systemComparison.validHours)}</td>
                           </tr>
@@ -2398,7 +2429,7 @@ export default function CompressorAnalyze() {
                           <tr style={{ borderTop: '1.5px solid #cbd5e1' }}>
                             <td><strong>{intl.get('COMP_AVERAGE_LEAKAGE') || 'Average Leakage'}</strong></td>
                             <td className="mono-num">
-                              {systemComparison.hasLeakBaseline ? `${fmtFlow(systemComparison.averageLeakage)} ${systemComparison.flowUnit}` : NO_LEAK_DASH}
+                              {systemComparison.hasLeakBaseline ? `${fmtFlow(systemComparison.averageLeakage, flowDisplayRes)} ${systemComparison.flowUnit}` : NO_LEAK_DASH}
                             </td>
                             <td><strong>{intl.get('COMP_TOTAL_LEAKAGE') || 'Total Leakage'}</strong></td>
                             <td className="mono-num">
@@ -2433,13 +2464,13 @@ export default function CompressorAnalyze() {
                       <tbody>
                         <tr>
                           <td><strong>{intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(systemResult.averageFlow)} {systemResult.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(systemResult.averageFlow, flowDisplayRes)} {systemResult.flowUnit}</td>
                           <td><strong>{intl.get('COMP_MAX_FLOW') || 'Max Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(systemResult.maxFlow)} {systemResult.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(systemResult.maxFlow, flowDisplayRes)} {systemResult.flowUnit}</td>
                         </tr>
                         <tr>
                           <td><strong>{intl.get('COMP_MIN_FLOW') || 'Min Flow'}</strong></td>
-                          <td className="mono-num">{fmtFlow(systemResult.minFlow)} {systemResult.flowUnit}</td>
+                          <td className="mono-num">{fmtFlow(systemResult.minFlow, flowDisplayRes)} {systemResult.flowUnit}</td>
                           <td><strong>{intl.get('COMP_TOTAL_AIR_DELIVERY') || 'Total Air Delivery'}</strong></td>
                           <td className="mono-num">{fmt(systemResult.totalAirDelivery, 1)} {systemResult.consumptionUnit}</td>
                         </tr>
@@ -2470,7 +2501,7 @@ export default function CompressorAnalyze() {
                         <tr style={{ borderTop: '1.5px solid #cbd5e1' }}>
                           <td><strong>{intl.get('COMP_AVERAGE_LEAKAGE') || 'Average Leakage'}</strong></td>
                           <td className="mono-num">
-                            {systemResult.hasLeakBaseline ? `${fmtFlow(systemResult.averageLeakage)} ${systemResult.flowUnit}` : NO_LEAK_DASH}
+                            {systemResult.hasLeakBaseline ? `${fmtFlow(systemResult.averageLeakage, flowDisplayRes)} ${systemResult.flowUnit}` : NO_LEAK_DASH}
                           </td>
                           <td><strong>{intl.get('COMP_TOTAL_LEAKAGE') || 'Total Leakage'}</strong></td>
                           <td className="mono-num">
@@ -2643,13 +2674,13 @@ export default function CompressorAnalyze() {
                             </tr>
                             <tr>
                               <td>{`${intl.get('COMP_MAX_FLOW') || 'Max Flow'} (${systemResult.flowUnit})`}</td>
-                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.MaxFlow)}</td>)}
-                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.maxFlow)}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.MaxFlow, flowDisplayRes)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.maxFlow, flowDisplayRes)}</td>
                             </tr>
                             <tr>
                               <td>{`${intl.get('COMP_AVERAGE_FLOW') || 'Average Flow'} (${systemResult.flowUnit})`}</td>
-                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.AverageFlow)}</td>)}
-                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.averageFlow)}</td>
+                              {selectedComps.map((c, i) => <td key={i} className="mono-num">{fmtFlow(c.AverageFlow, flowDisplayRes)}</td>)}
+                              <td className="mono-num caa-total-col">{fmtFlow(systemResult.averageFlow, flowDisplayRes)}</td>
                             </tr>
                             <tr>
                               <td>{`${intl.get('COMP_TOTAL_AIR_DELIVERY') || 'Total Air Delivery'} (${systemResult.consumptionUnit})`}</td>
@@ -2835,8 +2866,8 @@ export default function CompressorAnalyze() {
                                 <td className="mono-num">{fmt(c.NumOfLoad_UnloadChanges, 0)}</td>
                                 <td className="mono-num">{fmtKwh(c.TotalEnergyConsumption)}</td>
                                 <td className="mono-num">{fmtCost(c.TotalCost)}</td>
-                                <td className="mono-num">{fmtFlow(c.MaxFlow)}</td>
-                                <td className="mono-num">{fmtFlow(c.AverageFlow)}</td>
+                                <td className="mono-num">{fmtFlow(c.MaxFlow, flowDisplayRes)}</td>
+                                <td className="mono-num">{fmtFlow(c.AverageFlow, flowDisplayRes)}</td>
                                 <td className="mono-num">{fmt(c.SpecificPower, 4)}</td>
                                 {showCO2 && <td className="mono-num">{fmt(c.CO2Emmision, 2)}</td>}
                               </tr>
@@ -2856,8 +2887,8 @@ export default function CompressorAnalyze() {
                               <td className="mono-num">{fmt(selectedComps.reduce((s, c) => s + c.NumOfLoad_UnloadChanges, 0), 0)}</td>
                               <td className="mono-num">{fmtKwh(systemResult.totalEnergyConsumption)}</td>
                               <td className="mono-num">{fmtCost(systemResult.totalCost)}</td>
-                              <td className="mono-num">{fmtFlow(systemResult.maxFlow)}</td>
-                              <td className="mono-num">{fmtFlow(systemResult.averageFlow)}</td>
+                              <td className="mono-num">{fmtFlow(systemResult.maxFlow, flowDisplayRes)}</td>
+                              <td className="mono-num">{fmtFlow(systemResult.averageFlow, flowDisplayRes)}</td>
                               <td className="mono-num">{fmt(systemResult.specificPower, 4)}</td>
                               {showCO2 && <td className="mono-num">{fmt(systemResult.totalCO2Emmision, 2)}</td>}
                             </tr>

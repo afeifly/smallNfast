@@ -129,6 +129,8 @@ jobs:
       - name: Build Tauri Windows Release (.exe) [${{ matrix.mode }}]
         env:
           VITE_BUILD_MODE: ${{ matrix.mode }}
+          VITE_ENABLE_CONSUMPTION_REPORT: 'true'
+          VITE_ENABLE_COMPRESSOR_ANALYZE: 'true'
         shell: bash
         run: npm run tauri:build:${{ matrix.mode }}
 
@@ -215,6 +217,8 @@ jobs:
       - name: Build Tauri macOS Release [${{ matrix.mode }}]
         env:
           VITE_BUILD_MODE: ${{ matrix.mode }}
+          VITE_ENABLE_CONSUMPTION_REPORT: 'true'
+          VITE_ENABLE_COMPRESSOR_ANALYZE: 'true'
         run: npm run tauri:build:${{ matrix.mode }}
 
       - name: Package macOS DMG [${{ matrix.mode }}]
@@ -309,6 +313,8 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           VITE_BUILD_MODE: ${{ matrix.mode == 'atlas' && 'basic' || matrix.mode }}
           VITE_OEM: ${{ matrix.mode == 'atlas' && 'atlas' || 'suto' }}
+          VITE_ENABLE_CONSUMPTION_REPORT: 'true'
+          VITE_ENABLE_COMPRESSOR_ANALYZE: 'true'
         run: |
           if [ "${{ matrix.mode }}" = "atlas" ]; then
             npm run tauri:android:build:atlas:debug

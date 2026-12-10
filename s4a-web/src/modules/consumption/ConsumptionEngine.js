@@ -1,3 +1,5 @@
+import { resolveChannelResolution } from '../../util/resolution';
+
 /**
  * ConsumptionEngine.js
  *
@@ -141,6 +143,15 @@ export function runReport(groups, allRows, channels, startMs, endMs, period, cos
   const chMap = {};
   channels.forEach(ch => { chMap[ch.channel_id] = ch; });
 
+  const getColResolution = (ch) => {
+    if (!ch) return 2;
+    return resolveChannelResolution({
+      unit: ch.unit ?? ch.unit_in_ascii,
+      unit_index: ch.unit_index,
+      resolution: ch.resolution,
+    });
+  };
+
   groups.forEach(g => {
     g.subChannelIds.forEach(cid => {
       const ch = chMap[cid];
@@ -148,6 +159,7 @@ export function runReport(groups, allRows, channels, startMs, endMs, period, cos
         key: `ch_${cid}`,
         label: ch ? (ch.logic_channel_description || `Ch${cid}`) : `Ch${cid}`,
         unit: ch ? ch.unit_in_ascii : '',
+        resolution: getColResolution(ch),
         groupId: g.id,
         isSum: false,
         isMain: false,
@@ -155,10 +167,12 @@ export function runReport(groups, allRows, channels, startMs, endMs, period, cos
       });
     });
     if (g.needsSum && g.subChannelIds.length > 1) {
+      const subResolutions = g.subChannelIds.map(cid => getColResolution(chMap[cid]));
       columns.push({
         key: `sum_${g.id}`,
         label: `${g.name} Sum`,
         unit: g.subChannelIds.length > 0 ? (chMap[g.subChannelIds[0]]?.unit_in_ascii || '') : '',
+        resolution: subResolutions.length > 0 ? Math.max(...subResolutions) : 2,
         groupId: g.id,
         isSum: true,
         isMain: false,
@@ -171,6 +185,7 @@ export function runReport(groups, allRows, channels, startMs, endMs, period, cos
         key: `main_${g.mainChannelId}`,
         label: ch ? (ch.logic_channel_description || `Ch${g.mainChannelId}`) : `Ch${g.mainChannelId}`,
         unit: ch ? ch.unit_in_ascii : '',
+        resolution: getColResolution(ch),
         groupId: g.id,
         isSum: false,
         isMain: true,

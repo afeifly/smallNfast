@@ -238,4 +238,34 @@ describe('CompressorEngine helpers', () => {
     expect(fRes.validHours).toBeCloseTo(4 / 3600, 6);
     expect(fRes.totalAirDelivery).toBeCloseTo(0.4, 6);
   });
+
+  it('preserves per-channel and report flowResolution in batch and streaming flow analyses', () => {
+    const chs = [
+      { channel_id: 1, unit_in_ascii: 'm\u00B3/h', resolution: 3, full_channel_name: 'HighRes Flow' },
+      { channel_id: 2, unit_in_ascii: 'm\u00B3/h', resolution: 0, full_channel_name: 'Default Flow' },
+    ];
+    const data = new Map([
+      [1, [{ timestampMs: 0, value: 12.345 }, { timestampMs: 1000, value: 12.345 }]],
+      [2, [{ timestampMs: 0, value: 100 }, { timestampMs: 1000, value: 100 }]],
+    ]);
+    const batch = analyzeFlowChannels(chs, data, 1, { targetFlowUnit: 'm\u00B3/h' });
+    expect(batch.channels[0].resolution).toBe(3);
+    expect(batch.channels[1].resolution).toBe(1);
+    expect(batch.flowResolution).toBe(3);
+
+    const streaming = createStreamingAnalyzer({
+      mode: 'flow',
+      channels: chs,
+      sampleIntervalSec: 1,
+      options: { targetFlowUnit: 'm\u00B3/h' },
+    });
+    streaming.feedRows([
+      { timestampMs: 0, values: { 1: 12.345, 2: 100 } },
+      { timestampMs: 1000, values: { 1: 12.345, 2: 100 } },
+    ]);
+    const streamRes = streaming.finalize();
+    expect(streamRes.flowReport.channels[0].resolution).toBe(3);
+    expect(streamRes.flowReport.channels[1].resolution).toBe(1);
+    expect(streamRes.flowReport.flowResolution).toBe(3);
+  });
 });

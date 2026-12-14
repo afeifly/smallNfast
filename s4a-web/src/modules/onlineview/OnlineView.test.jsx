@@ -3,6 +3,8 @@ import React from 'react';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import OnlineView, { clearOnlineCache } from './OnlineView';
 import TauriSutoAPI from '../../api/TauriSutoAPI';
+import * as liveDataSource from '../../util/liveDataSource';
+import * as calibration from './userCalibration';
 
 describe('OnlineView Component', () => {
   beforeEach(() => {
@@ -11,7 +13,35 @@ describe('OnlineView Component', () => {
   });
 
   afterEach(() => {
+    liveDataSource.setRecordingDemand(false);
     clearOnlineCache();
+  });
+
+  it.each([false, true])('pauses polling for calibration and restores the previous paused=%s state', async (paused) => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: 0x1230, serial_number: '12345678',
+    });
+    const measurement = vi.spyOn(TauriSutoAPI, 'getMeasurementData').mockResolvedValue([]);
+    vi.spyOn(calibration, 'loadUserCalibration').mockReturnValue(new Promise(() => {}));
+    render(<OnlineView deviceInfo={{ transport: 'BLE' }} />);
+    const serial = await screen.findByText('12345678');
+    if (paused) fireEvent.click(screen.getByRole('button', { name: 'Pause Polling' }));
+
+    // Recording demand must not keep the shared poller issuing commands during calibration.
+    liveDataSource.setRecordingDemand(true);
+    await waitFor(() => expect(measurement).toHaveBeenCalled());
+    measurement.mockClear();
+    fireEvent.click(serial, { shiftKey: true });
+    await liveDataSource.pollOnce();
+    expect(measurement).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(measurement).toHaveBeenCalled());
+    liveDataSource.setRecordingDemand(false);
+    expect(liveDataSource.isPolling()).toBe(!paused);
+    expect(screen.getByRole('button', { name: paused ? 'Resume Polling' : 'Pause Polling' })).toBeInTheDocument();
   });
 
   it('displays clean loading state initially without showing premature device panel or fallback names', async () => {
@@ -71,5 +101,61 @@ describe('OnlineView Component', () => {
     expect(screen.queryByText('FA 300')).toBeNull();
     expect(screen.getByText('Flow')).toBeDefined();
     expect(screen.getByText('12.5')).toBeDefined();
+  });
+
+  it.each([
+    ['S403 hardware ID', { device_id: 0x1230 }],
+    ['S423-V hardware ID', { device_id: '0x1233' }],
+    ['S403-D hardware ID', { device_id: 0x1234 }],
+    ['S403-V-D unprefixed hardware ID', { device_id: '1235' }],
+    ['decimal model ID', { device_id: '423' }],
+    ['device name', { device_name: 'S 403-V' }],
+    ['S401 name', { device_name: 'S401' }],
+    ['S401 model number', { device_id: 401 }],
+  ])('opens and closes the hidden dialog for %s only on Shift-click', async (_label, sysInfo) => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({ ...sysInfo, serial_number: '12345678' });
+
+    render(<OnlineView deviceInfo={{ transport: 'BLE' }} isPaused />);
+    const serial = await screen.findByText('12345678');
+
+    fireEvent.click(serial);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(serial, { shiftKey: true });
+    expect(screen.getByRole('dialog', { name: 'User Calibration' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('does not treat the ambiguous 0x1049 ID alone as an S401', async () => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: 0x1049,
+      device_name: 'S132',
+      serial_number: '12345678',
+    });
+
+    render(<OnlineView deviceInfo={{ transport: 'BLE' }} isPaused />);
+    fireEvent.click(await screen.findByText('12345678'), { shiftKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it.each([
+    ['S418', 0x120e],
+    ['S421', 421],
+  ])('does not open the dialog for %s even on Shift-click', async (deviceName, deviceId) => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: deviceId,
+      device_name: deviceName,
+      serial_number: '12345678',
+    });
+
+    render(<OnlineView deviceInfo={{ transport: 'BLE' }} isPaused />);
+    fireEvent.click(await screen.findByText('12345678'), { shiftKey: true });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

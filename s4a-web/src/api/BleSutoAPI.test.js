@@ -1,8 +1,177 @@
-import { describe, it, expect, vi } from 'vitest';
-import { BleSutoAPI } from './BleSutoAPI';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { BleSutoAPI, BleSutoManager } from './BleSutoAPI';
 import TauriSutoAPI from './TauriSutoAPI';
 
+describe('BLE serial number discovery', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function makeDevice() {
+    const write = { uuid: 'ffe9', properties: { write: true } };
+    const notify = {
+      uuid: 'ffe4', properties: { notify: true },
+      startNotifications: vi.fn().mockResolvedValue(), addEventListener: vi.fn(),
+    };
+    const server = {
+      connected: true,
+      getPrimaryServices: vi.fn().mockResolvedValue([{
+        uuid: 'ffe0', getCharacteristics: vi.fn().mockResolvedValue([write, notify]),
+      }]),
+    };
+    return {
+      id: 'random-browser-id-ulb6rA==', name: 'S463-11268888',
+      addEventListener: vi.fn(),
+      gatt: { connected: false, connect: vi.fn().mockResolvedValue(server) },
+    };
+  }
+
+  it('reads the serial number using the system command if discovery times out', async () => {
+    const manager = new BleSutoManager();
+    const serial = new Uint8Array(4);
+    new DataView(serial.buffer).setUint32(0, 11268888, true);
+    const reply = manager._packPacket(1, [0x3e, ...serial]);
+    const send = vi.spyOn(manager, 'writeAndRead')
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(reply);
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+
+    const info = await manager._setupGattAndIdentify(makeDevice());
+
+    expect(send.mock.calls.map(([packet]) => packet)).toEqual([
+      [1, 5, 0x41, 0xb9, 0], [0, 5, 0x41, 0xba, 0],
+      [1, 7, 1, 0xff, 3, 0xf5, 0],
+    ]);
+    expect(info.serial_number).toBe('11268888');
+    expect((await manager.getSystemInfo()).serial_number).toBe('11268888');
+    expect(TauriSutoAPI.logClientEvent).toHaveBeenCalledWith(
+      'ERROR', 'BLE_DISC',
+      expect.stringContaining('command DEVICE_INFORMATION, bytes [0x41], frame [0x00, 0x05, 0x41, 0xba, 0x00]')
+    );
+  });
+
+  it.each(['timeout', 'incomplete'])('reports an unavailable serial when the command is %s', async (failure) => {
+    const manager = new BleSutoManager();
+    const send = vi.spyOn(manager, 'writeAndRead')
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockRejectedValueOnce(new Error('timeout'));
+    if (failure === 'timeout') {
+      send.mockRejectedValueOnce(new Error('timeout'));
+    } else {
+      send.mockResolvedValueOnce(manager._packPacket(1, [0x3e, 1, 2]));
+    }
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+
+    const info = await manager._setupGattAndIdentify(makeDevice());
+
+    expect(info.serial_number).toBeNull();
+    expect((await manager.getSystemInfo()).serial_number).toBeNull();
+    expect(log).toHaveBeenCalledWith(
+      'ERROR', 'BLE_DISC',
+      expect.stringContaining('command GET_SERIAL_NUMBER, bytes [0x01, 0xff, 0x03], frame [0x01, 0x07, 0x01, 0xff, 0x03, 0xf5, 0x00]')
+    );
+  });
+
+  it('keeps the existing discovery serial without issuing a second serial query', async () => {
+    const manager = new BleSutoManager();
+    const response = manager._packPacket(1, [0x3e, 1, 2, 0x13, 100, 0x18, 0xf3, 0xab, 0]);
+    const send = vi.spyOn(manager, 'writeAndRead').mockResolvedValue(response);
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+
+    const info = await manager._setupGattAndIdentify(makeDevice());
+
+    expect(info.serial_number).toBe('11268888');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes unexpected and manual disconnects and reports the active command', async () => {
+    const manager = new BleSutoManager();
+    const device = makeDevice();
+    const response = manager._packPacket(1, [0x3e, 1, 2, 0x13, 100, 0x18, 0xf3, 0xab, 0]);
+    vi.spyOn(manager, 'writeAndRead').mockResolvedValue(response);
+    const reconnect = vi.spyOn(manager, '_scheduleAutoReconnect').mockImplementation(() => {});
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    await manager._setupGattAndIdentify(device);
+    const onDisconnect = device.addEventListener.mock.calls.find(([event]) => event === 'gattserverdisconnected')[1];
+
+    manager._activePacket = manager._packPacket(1, [1, 0xff, 3]);
+    onDisconnect();
+    expect(log).toHaveBeenCalledWith('ERROR', 'BLE_CONN', expect.stringContaining('command GET_SERIAL_NUMBER'));
+    expect(reconnect).toHaveBeenCalledOnce();
+
+    manager._activePacket = null;
+    await manager.disconnect();
+    onDisconnect();
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_CONN', expect.stringContaining('no command in flight'));
+    expect(reconnect).toHaveBeenCalledOnce();
+  });
+});
+
+describe('BLE command diagnostics', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([1500, 2000, 5000])('logs and propagates a %ims timeout with the full command and frame', async (timeout) => {
+    vi.useFakeTimers();
+    const manager = new BleSutoManager();
+    manager.server = { connected: true };
+    manager.rxChar = { properties: { write: true }, writeValueWithResponse: vi.fn().mockResolvedValue() };
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    const packet = manager._packPacket(1, [1, 0xff, 3]);
+    const result = manager.writeAndRead(packet, timeout);
+    const rejection = expect(result).rejects.toThrow(
+      `BLE Communication timeout: no response within ${timeout}ms (command GET_SERIAL_NUMBER, bytes [0x01, 0xff, 0x03], frame [0x01, 0x07, 0x01, 0xff, 0x03, 0xf5, 0x00])`
+    );
+
+    await vi.advanceTimersByTimeAsync(timeout);
+    await rejection;
+    expect(log).toHaveBeenCalledWith('ERROR', 'BLE_RX', expect.stringContaining('command GET_SERIAL_NUMBER'));
+    expect(log).not.toHaveBeenCalledWith('WARN', 'BLE_RX', expect.stringContaining('timeout'));
+  });
+
+  it('retains the bytes of unknown commands and invalid responses', async () => {
+    const manager = new BleSutoManager();
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    vi.spyOn(manager, 'writeAndRead').mockResolvedValue([1, 2]);
+    await expect(manager.sendCommand(0xfe, 0xfd, 0xfc, [0x42])).rejects.toThrow(
+      'command UNKNOWN_COMMAND, bytes [0xfe, 0xfd, 0xfc, 0x42]'
+    );
+    expect(log).toHaveBeenCalledWith('ERROR', 'BLE_RX', expect.stringContaining('Incomplete BLE response'));
+  });
+
+  it('reports the failing channel batch with its actual packet', async () => {
+    const manager = new BleSutoManager();
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    vi.spyOn(manager, 'writeAndRead')
+      .mockResolvedValueOnce(manager._packPacket(1, [0x3e, 1]))
+      .mockRejectedValue(new Error('timeout'));
+
+    expect(await manager.getChannels()).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      'ERROR', 'BLE_CH',
+      expect.stringContaining('command GET_CHANNEL_CONFIGURATION, bytes [0x04, 0x02, 0x02, 0x01, 0x01], frame [0x01, 0x09, 0x04, 0x02, 0x02, 0x01, 0x01, 0xec, 0x00]')
+    );
+    expect(log).toHaveBeenCalledWith(
+      'ERROR', 'BLE_CH', expect.stringContaining('command GET_TRANSFORMED_CHANNEL_CONFIGURATION')
+    );
+  });
+});
+
 describe('BleSutoAPI channel parsing & normalization', () => {
+  it('validates BLE command responses before reporting success', async () => {
+    const success = BleSutoAPI._packPacket(1, [0x3e, 42]);
+    const write = vi.spyOn(BleSutoAPI, 'writeAndRead').mockResolvedValueOnce(success);
+    await expect(BleSutoAPI.sendCommand(9, 3, 0x90)).resolves.toEqual([42]);
+    const badChecksum = [...success];
+    badChecksum[badChecksum.length - 2] ^= 1;
+    write.mockResolvedValueOnce(badChecksum);
+    await expect(BleSutoAPI.sendCommand(9, 3, 0x91, [1])).rejects.toThrow('checksum');
+    write.mockResolvedValueOnce(success.slice(0, -1));
+    await expect(BleSutoAPI.sendCommand(9, 3, 0x91, [1])).rejects.toThrow('Incomplete');
+    write.mockRestore();
+  });
+
   it('parses raw 204-byte channel struct without ReferenceError and sets all required view fields', () => {
     const raw = new Uint8Array(204);
     raw[0] = 1; // logical channel 1

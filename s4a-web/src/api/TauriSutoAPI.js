@@ -2087,6 +2087,12 @@ export const TauriSutoAPI = {
    * @param {number} [addr]
    */
   async sendCommand(cty, scty, act, data = null, addr = null) {
+    if (activeTransport === 'BLE_WEB') {
+      if (addr != null && addr !== BleSutoAPI.devAddr) {
+        throw new Error('The requested address does not match the connected BLE device.');
+      }
+      return await BleSutoAPI.sendCommand(cty, scty, act, data || []);
+    }
     return await invoke('suto_send_command', {
       addr,
       cty,

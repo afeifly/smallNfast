@@ -39,6 +39,10 @@ STDB supports file details, charts, tables, compressor analysis and CSV/Excel ex
 
 Exports include all channels and records in the combined view, create separate files and do not change the STDB sources. Large exports require a browser with streaming file-save support; Excel exports are also subject to its worksheet row limit. Data Studio, consumption reports and CSD export are currently unavailable for STDB.
 
+### User calibration
+
+For an S401, S403 or S423 connected over BLE, Shift-click its serial number in Online View to open user calibration. S403/S423 variants are recognized by ID; S401 requires a matching model name or model number. Add two to fifteen actual/reference flow points and confirm **Save to device**. Changes to points or the calibration switch are staged until saved; the switch can also be changed directly when the displayed points match the device. Background live polling pauses while the dialog is open and resumes according to its previous state after closing; the dialog continues reading calibration flow. Use **Close** to dismiss the dialog (Escape and backdrop clicks do not close it). Closing the dialog does not change the device. If a write fails, reload and verify the device's calibration before retrying. No calibration data is uploaded.
+
 ---
 
 ## Build Modes (Full vs Basic)

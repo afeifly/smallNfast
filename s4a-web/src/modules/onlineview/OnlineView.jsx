@@ -2,12 +2,13 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import intl from 'react-intl-universal';
 import TauriSutoAPI from '../../api/TauriSutoAPI';
 import DebugLogModal from '../../components/DebugLogModal';
+import UserCalibrationDialog from './UserCalibrationDialog';
 import './OnlineView.css';
 
 import { resolveChannelResolution, formatChannelValue } from '../../util/resolution';
 import { resolveDeviceTypeName } from '../../util/platform';
 import { getBrandConfig } from '../../util/brand';
-import { subscribeLive, setViewDemand, pollOnce } from '../../util/liveDataSource';
+import { subscribeLive, setViewDemand, pollOnce, pausePolling, resumePolling } from '../../util/liveDataSource';
 
 function formatValue(val, resolution = 2) {
   // SUTO invalid sentinels — exactly these two values
@@ -21,6 +22,21 @@ function formatDateTime(d) {
   if (!d || isNaN(d.getTime())) return '';
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function calibrationDeviceInfo(sysInfo, deviceInfo) {
+  const rawId = sysInfo?.device_id ?? deviceInfo?.deviceId ?? deviceInfo?.device_id;
+  const id = typeof rawId === 'string' && /^123[0-5]$/i.test(rawId.trim())
+    ? parseInt(rawId, 16)
+    : Number(rawId);
+  const names = [sysInfo?.device_name, sysInfo?.model, deviceInfo?.device, deviceInfo?.name, deviceInfo?.device_description]
+    .filter((name) => typeof name === 'string');
+  return {
+    supported: [401, 403, 423, 0x1230, 0x1231, 0x1232, 0x1233, 0x1234, 0x1235].includes(id)
+      || names.some((name) => /\bS\s?(?:401|403|423)(?!\d)/i.test(name)),
+    vacuum: [0x1232, 0x1233, 0x1235].includes(id)
+      || names.some((name) => /\bS\s?(?:403|423)[-\s]?V(?:\b|[-_])/i.test(name)),
+  };
 }
 
 // Session cache for preserving sensor-channel structure across view navigation
@@ -61,10 +77,13 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
   const [lastUpdate, setLastUpdate] = useState(null);
   const [error, setError] = useState(null);
   const [showLogs, setShowLogs] = useState(false);
+  const [showDeviceSettings, setShowDeviceSettings] = useState(false);
   const isMountedRef = useRef(true);
   const viewActiveRef = useRef(false);
 
   const deviceDisplayName = resolveDeviceTypeName(sysInfo, deviceInfo);
+  const calibrationDevice = calibrationDeviceInfo(sysInfo, deviceInfo);
+  const supportsDeviceSettings = calibrationDevice.supported;
   const isEthernet = deviceInfo?.transport === 'TCP' || deviceInfo?.transport === 'API' || TauriSutoAPI.getActiveTransport() === 'TCP' || TauriSutoAPI.getActiveTransport() === 'API' || Boolean(deviceInfo?.host);
   const rawIp = deviceInfo?.host || deviceInfo?.ip || sysInfo?.ip || null;
   const ethernetIp = isEthernet && rawIp
@@ -193,7 +212,13 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
     loadInitialData();
   }, [loadInitialData]);
 
-  const shouldPoll = isLive && !isPaused;
+  const shouldPoll = isLive && !isPaused && !showDeviceSettings;
+
+  useEffect(() => {
+    if (!showDeviceSettings) return;
+    pausePolling();
+    return () => resumePolling();
+  }, [showDeviceSettings]);
 
   // Declare view demand to the shared data source. While paused / on another
   // tab this view stops consuming, but the poll loop keeps running whenever
@@ -332,7 +357,17 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
               )}
               {sysInfo?.serial_number && (
                 <span className="device-meta-item">
-                  SN: <strong>{sysInfo.serial_number}</strong>
+                  SN: {supportsDeviceSettings ? (
+                    <button
+                      type="button"
+                      className="device-serial-trigger"
+                      onClick={(event) => {
+                        if (event.shiftKey) setShowDeviceSettings(true);
+                      }}
+                    >
+                      <strong>{sysInfo.serial_number}</strong>
+                    </button>
+                  ) : <strong>{sysInfo.serial_number}</strong>}
                 </span>
               )}
               {sysInfo?.firmware_version && (
@@ -433,6 +468,9 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
 
       {/* Embedded Diagnostic Log Modal */}
       <DebugLogModal isOpen={showLogs} onClose={() => setShowLogs(false)} />
+      {showDeviceSettings && supportsDeviceSettings && sysInfo?.serial_number && (
+        <UserCalibrationDialog key={`${deviceKey}_${sysInfo.serial_number}`} isVacuum={calibrationDevice.vacuum} onClose={() => setShowDeviceSettings(false)} />
+      )}
     </div>
   );
 }

@@ -1,0 +1,93 @@
+.uc-dialog .MuiDialog-paper {
+  min-height: min(720px, calc(100dvh - 64px));
+}
+
+.uc-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 0;
+}
+
+.uc-body {
+  color: #334155;
+}
+
+.uc-body p {
+  color: #64748b;
+  font-size: 0.875rem;
+}
+
+.uc-toggle {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #f1f5f9;
+  border-radius: 8px;
+  padding: 4px 12px;
+}
+
+.uc-input-grid {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 220px) auto;
+  justify-content: start;
+  align-items: center;
+  gap: 12px;
+}
+
+.uc-input-grid label {
+  grid-column: 1;
+}
+
+.uc-input-grid .uc-add-point {
+  grid-column: 3;
+  grid-row: 2;
+  white-space: nowrap;
+}
+
+.uc-input-grid input,
+.uc-input-grid output {
+  grid-column: 2;
+  min-width: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+.uc-input-grid output {
+  background: #f8fafc;
+}
+
+.uc-points {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.875rem;
+}
+
+.uc-points th,
+.uc-points td {
+  padding: 6px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.uc-error,
+.uc-notice {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+}
+
+.uc-error {
+  color: #991b1b;
+  background: #fef2f2;
+}
+
+.uc-notice {
+  color: #065f46;
+  background: #ecfdf5;
+}

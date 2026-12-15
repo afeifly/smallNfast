@@ -13,7 +13,7 @@ use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use super::logger::log_event;
-use super::transport::SutoTransport;
+use super::transport::{BleCommandPacing, SutoTransport};
 
 static SHARED_ADAPTER: OnceLock<Adapter> = OnceLock::new();
 static ADAPTER_INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -157,6 +157,7 @@ pub struct BleTransport {
     condvar: Arc<Condvar>,
     is_open: Arc<Mutex<bool>>,
     device_name: String,
+    command_pacing: BleCommandPacing,
 }
 
 impl BleTransport {
@@ -471,6 +472,7 @@ impl BleTransport {
             condvar,
             is_open,
             device_name,
+            command_pacing: BleCommandPacing::default(),
         })
     }
 
@@ -538,6 +540,10 @@ impl SutoTransport for BleTransport {
         *self.is_open.lock().unwrap()
     }
 
+    fn ble_command_pacing(&mut self) -> Option<&mut BleCommandPacing> {
+        Some(&mut self.command_pacing)
+    }
+
     fn write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize, String> {
         if !self.is_open() {
             return Err("BLE transport is not open".into());
@@ -577,6 +583,7 @@ impl SutoTransport for BleTransport {
     }
 
     fn close(&mut self) -> Result<(), String> {
+        self.command_pacing = BleCommandPacing::default();
         let mut open_lock = self.is_open.lock().unwrap();
         *open_lock = false;
         self.condvar.notify_all();

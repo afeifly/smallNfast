@@ -11,6 +11,7 @@
 
 import TauriSutoAPI from './TauriSutoAPI';
 import { resolveChannelResolution } from '../util/resolution';
+import { readS46xLog, readS46xLoggerStatus } from './s46xLogger';
 
 // SUTO Official Hardware Bluetooth Low Energy (BLE) UUID Configurations
 // Reference: /Users/ex/project/suto_flutter_series/suto_lib/lib/communication/ble/ble_device.dart
@@ -80,6 +81,7 @@ export const SUTO_DEVICE_MODELS = {
   0x106f: 'S600-AC',
   0x1080: 'DP500',
   0x1082: 'DP520',
+  0x1203: 'S421',
   0x120e: 'S418-DN8',
   0x120f: 'S418-DN15',
   0x1210: 'S418-DN20',
@@ -125,6 +127,13 @@ const SUTO_UNITS = [
 // (CSLib `CommConst.CSCOMM_CONSUMPTION_UNIT_INDEX`).
 const CONSUMPTION_UNIT_INDEX = [24, 25, 26, 27, 28, 47];
 
+const BLE_MIN_COMMAND_GAP_MS = 50;
+const BLE_MAX_COMMAND_GAP_MS = 300;
+const BLE_GAP_BACKOFF_MS = 50;
+const BLE_GAP_RECOVERY_RESPONSES = 10;
+
+class BleResponseTimeoutError extends Error {}
+
 function decodeValue(view, mbType, unitIndex) {
   if (CONSUMPTION_UNIT_INDEX.includes(unitIndex)) {
     return view.getUint32(0, true);
@@ -152,6 +161,7 @@ export class BleSutoManager {
     this._bleLock = Promise.resolve();
     this._pendingRxCallback = null;
     this._activePacket = null;
+    this._resetCommandPacing();
     this.historyBuffer = new Map();
     this._isManualDisconnect = false;
     this._reconnectTimer = null;
@@ -332,6 +342,7 @@ export class BleSutoManager {
    */
   async _setupGattAndIdentify(device) {
     this._isManualDisconnect = false;
+    this._resetCommandPacing();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -598,7 +609,24 @@ export class BleSutoManager {
     this.device = null;
     this.systemInfo = null;
     this.rxBuffer = [];
+    this._resetCommandPacing();
     TauriSutoAPI.logClientEvent('INFO', 'BLE_CONN', 'BLE session closed');
+  }
+
+  _resetCommandPacing() {
+    this._lastCommandFinishedAt = null;
+    this._commandGapMs = BLE_MIN_COMMAND_GAP_MS;
+    this._pacedSuccesses = 0;
+  }
+
+  _adjustCommandGap(nextGap, reason) {
+    this._pacedSuccesses = 0;
+    if (nextGap === this._commandGapMs) return;
+    TauriSutoAPI.logClientEvent(
+      'INFO', 'BLE_PACE',
+      `Adaptive BLE command gap: ${this._commandGapMs}ms -> ${nextGap}ms (${reason}; commands are not retried)`
+    );
+    this._commandGapMs = nextGap;
   }
 
   /**
@@ -616,16 +644,34 @@ export class BleSutoManager {
     const prevLock = this._bleLock;
     let releaseLock;
     this._bleLock = new Promise(resolve => { releaseLock = resolve; });
+    let closelySpaced = false;
 
     try {
       await prevLock.catch(() => {});
+      if (this._lastCommandFinishedAt !== null) {
+        const remaining = this._commandGapMs - (Date.now() - this._lastCommandFinishedAt);
+        if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
+        // Widely spaced polls cannot establish whether a shorter gap is reliable.
+        closelySpaced = Date.now() - this._lastCommandFinishedAt <= this._commandGapMs + 10;
+      }
       this._activePacket = packet;
-      return await this._executeWriteAndRead(packet, timeoutMs);
+      const response = await this._executeWriteAndRead(packet, timeoutMs);
+      if (this._getResponseError(response)) {
+        this._pacedSuccesses = 0;
+      } else if (closelySpaced && ++this._pacedSuccesses >= BLE_GAP_RECOVERY_RESPONSES) {
+        this._adjustCommandGap(Math.max(BLE_MIN_COMMAND_GAP_MS, this._commandGapMs - 10), '10 valid closely spaced responses');
+      }
+      return response;
     } catch (error) {
+      this._pacedSuccesses = 0;
+      if (closelySpaced && error instanceof BleResponseTimeoutError) {
+        this._adjustCommandGap(Math.min(BLE_MAX_COMMAND_GAP_MS, this._commandGapMs + BLE_GAP_BACKOFF_MS), 'response timeout after a closely spaced command');
+      }
       const message = this._commandFailureMessage(packet, error);
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', message);
       throw new Error(message, { cause: error });
     } finally {
+      if (this._activePacket) this._lastCommandFinishedAt = Date.now();
       this._activePacket = null;
       releaseLock();
     }
@@ -635,28 +681,34 @@ export class BleSutoManager {
     const packet = this._packPacket(this.devAddr || 1, [cty, scty, act, ...data]);
     const raw = await this.writeAndRead(packet, 4000);
     try {
-      if (!this._isResponseComplete(raw)) throw new Error('Incomplete BLE response');
-      let offset = 0;
-      while (offset < raw.length) {
-        const length = raw[offset + 1];
-        if (length < (offset === 0 ? 5 : 4) || offset + length > raw.length) {
-          throw new Error('Invalid BLE response frame');
-        }
-        const frame = raw.slice(offset, offset + length);
-        if (this._calculateChecksum(frame.slice(0, -2)) !== frame[length - 2]) {
-          throw new Error('BLE response checksum mismatch');
-        }
-        if (offset === 0 && frame[2] !== 0x3e) {
-          throw new Error(`Device returned error status: 0x${frame[2].toString(16)}`);
-        }
-        offset += length;
-      }
+      const error = this._getResponseError(raw);
+      if (error) throw error;
       return this._deframeMultiFrame(raw);
     } catch (error) {
       const message = this._commandFailureMessage(packet, error);
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', message);
       throw new Error(message, { cause: error });
     }
+  }
+
+  _getResponseError(raw) {
+    if (!this._isResponseComplete(raw)) return new Error('Incomplete BLE response');
+    let offset = 0;
+    while (offset < raw.length) {
+      const length = raw[offset + 1];
+      if (length < (offset === 0 ? 5 : 4) || offset + length > raw.length) {
+        return new Error('Invalid BLE response frame');
+      }
+      const frame = raw.slice(offset, offset + length);
+      if (this._calculateChecksum(frame.slice(0, -2)) !== frame[length - 2]) {
+        return new Error('BLE response checksum mismatch');
+      }
+      if (offset === 0 && frame[2] !== 0x3e) {
+        return new Error(`Device returned error status: 0x${frame[2].toString(16)}`);
+      }
+      offset += length;
+    }
+    return null;
   }
 
   async _executeWriteAndRead(packet, timeoutMs = 3000) {
@@ -761,10 +813,6 @@ export class BleSutoManager {
 
       this._pendingRxCallback = checkCompletion;
 
-      // Poll periodically in case notification arrived before callback registered
-      checkTimer = setInterval(checkCompletion, 30);
-      checkCompletion();
-
       timeoutTimer = setTimeout(() => {
         cleanup();
         if (this.rxBuffer.length > 0) {
@@ -772,9 +820,13 @@ export class BleSutoManager {
           resolve(buf);
         } else {
           const msg = `BLE Communication timeout: no response within ${timeoutMs}ms`;
-          reject(new Error(msg));
+          reject(new BleResponseTimeoutError(msg));
         }
       }, timeoutMs);
+
+      // Register both timers before checking a response already buffered during the write.
+      checkTimer = setInterval(checkCompletion, 30);
+      checkCompletion();
     });
   }
 
@@ -817,6 +869,15 @@ export class BleSutoManager {
       '03 01 04': 'GET_LOG_CONTINUALLY_START_LINE',
       '03 01 05': 'GET_LOG_CONTINUALLY',
       '03 01 08': 'GET_LOG_TIME_POSITION',
+      '03 01 09': 'SET_LOG_TIMESTAMP_COMPENSATION',
+      '0f 00 00': 'GET_S46X_METER_TYPE',
+      '0f 00 08': 'GET_S46X_FLOW_UNIT',
+      '0f 00 0b': 'GET_S46X_CONSUMPTION_UNIT',
+      '0f 01 1f': 'GET_S46X_VELOCITY_UNIT',
+      '0f 01 1a': 'GET_S46X_ENERGY_FLOW_UNIT',
+      '0f 01 1d': 'GET_S46X_ENERGY_UNIT',
+      '0f 01 23': 'GET_S46X_TEMPERATURE_UNIT',
+      '0f 03 0b': 'GET_S461_ENERGY_ADD_CONSUMPTION',
       '09 03 09': 'GET_FLOW_UNIT',
       '09 03 0b': 'GET_PRESSURE_UNIT',
       '09 03 11': 'GET_SUPPORT_BIDIRECTIONAL',
@@ -1308,6 +1369,9 @@ export class BleSutoManager {
    */
   async getLoggerStatus() {
     if (!this.isConnected()) return null;
+    if (this._getS46xModel()) {
+      return readS46xLoggerStatus(this.sendCommand.bind(this));
+    }
     try {
       const status = {
         enabled: false,
@@ -1593,10 +1657,23 @@ export class BleSutoManager {
   }
 
   /**
-   * Read logged data from S461/S463 or S403/S423 device memory over BLE
+   * Identify S46x devices even when discovery fell back to the advertised name.
    */
+  _getS46xModel() {
+    const id = Number(this.systemInfo?.device_id);
+    if (id === 0x1302 || id === 463) return 'S463';
+    if (id === 0x1300 || id === 461) return 'S461';
+    const name = [this.systemInfo?.device_name, this.systemInfo?.model, this.device?.name].filter(Boolean).join(' ');
+    const match = name.match(/\bS\s?(461|463)(?!\d)/i);
+    return match ? `S${match[1]}` : null;
+  }
+
+  /** Read S461/S463 flow or energy logs using their model-specific layouts. */
   async readS461Log(startTime, stopTime, onProgress) {
-    return await this.readS403Log(startTime, stopTime, onProgress);
+    if (!this.isConnected()) throw new Error('BLE device not connected');
+    const model = this._getS46xModel();
+    if (!model) throw new Error('An identified S461/S463 device is required to read S46x logs.');
+    return readS46xLog(this.sendCommand.bind(this), model, startTime, stopTime, onProgress);
   }
 }
 

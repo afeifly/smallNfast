@@ -895,6 +895,7 @@ pub async fn suto_get_system_info(
                 0x1069 => info.device_name = Some("SUTO S600-1".to_string()),
                 0x106f => info.device_name = Some("SUTO S600-AC".to_string()),
                 0x1049 => info.device_name = Some("SUTO S132".to_string()),
+                DEVICE_TYPE_S421 => info.device_name = Some("SUTO S421".to_string()),
                 0x121e => info.device_name = Some("SUTO S605I".to_string()),
                 0x121f => info.device_name = Some("SUTO S605C".to_string()),
                 0x1220 => info.device_name = Some("SUTO S606I".to_string()),
@@ -1031,7 +1032,7 @@ fn format_unix_time_str(sec: i64) -> String {
 }
 
 /// Check if the currently connected device is a standalone flow meter (S403/S423,
-/// S461/S463, S418/S415/S419, S401, S120) so hub/display-only commands are skipped.
+/// S461/S463, S418/S415/S419, S401/S421, S120) so hub/display-only commands are skipped.
 fn active_standalone_flow_meter_info(state: &SutoState) -> Option<(u16, Option<String>)> {
     let dev_id = state
         .device_info

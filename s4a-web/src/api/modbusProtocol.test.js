@@ -502,22 +502,24 @@ describe('modbusProtocol Engine', () => {
       expect(getSutoModelFromDeviceId(0x1080)).toBe('S505 (DP500)');
     });
 
-    it('parses 8-byte CSCommDeviceID response', () => {
-      // 8 bytes: busVersion(1), devId(uint16 LE 0x1065), swVer(154 -> 1.54), serial(uint32 LE 33100123)
+    it.each([
+      [0x1065, 'S331', 33100123],
+      [0x1203, 'S421', 35188554],
+    ])('parses an 8-byte CSCommDeviceID response for %s', (id, model, serial) => {
       const raw = new Uint8Array(8);
       const dv = new DataView(raw.buffer);
       dv.setUint8(0, 1);
-      dv.setUint16(1, 0x1065, true); // S331
+      dv.setUint16(1, id, true);
       dv.setUint8(3, 154); // v1.54
-      dv.setUint32(4, 33100123, true);
+      dv.setUint32(4, serial, true);
 
       const parsed = parseCsDeviceInfoResponse(raw);
       expect(parsed).not.toBeNull();
-      expect(parsed.model).toBe('S331');
-      expect(parsed.serial).toBe('33100123');
+      expect(parsed.model).toBe(model);
+      expect(parsed.serial).toBe(String(serial));
       expect(parsed.softwareVersion).toBe('1.54');
       expect(parsed.busVersion).toBe(1);
-      expect(parsed.deviceId).toBe(0x1065);
+      expect(parsed.deviceId).toBe(id);
     });
   });
 

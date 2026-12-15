@@ -112,6 +112,12 @@ describe('OnlineView Component', () => {
     ['device name', { device_name: 'S 403-V' }],
     ['S401 name', { device_name: 'S401' }],
     ['S401 model number', { device_id: 401 }],
+    ['S421 hardware ID', { device_id: 0x1203 }],
+    ['S421 hexadecimal hardware ID', { device_id: '0x1203' }],
+    ['S421 unprefixed hardware ID', { device_id: '1203' }],
+    ['S421 decimal hardware ID', { device_id: '4611' }],
+    ['S421 model number', { device_id: 421 }],
+    ['S421 name', { device_name: 'S 421 - 35188554' }],
   ])('opens and closes the hidden dialog for %s only on Shift-click', async (_label, sysInfo) => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
@@ -144,7 +150,7 @@ describe('OnlineView Component', () => {
 
   it.each([
     ['S418', 0x120e],
-    ['S421', 421],
+    ['S461', 0x1300],
   ])('does not open the dialog for %s even on Shift-click', async (deviceName, deviceId) => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);

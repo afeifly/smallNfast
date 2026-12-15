@@ -81,4 +81,9 @@ describe('platform detection utilities', () => {
     expect(resolveDeviceTypeName(null, { name: 'S403', deviceId: 2 })).toBe('S403');
     expect(resolveDeviceTypeName(null, null)).toBe('Connected Hardware');
   });
+
+  it.each([0x1203, '0x1203', '1203', '4611'])('resolves S421 from hardware ID %s without a model name', deviceId => {
+    expect(resolveDeviceTypeName({ device_id: deviceId, device_name: 'Unknown sensor' })).toBe('S421');
+    expect(resolveDeviceTypeName(null, { deviceId })).toBe('S421');
+  });
 });

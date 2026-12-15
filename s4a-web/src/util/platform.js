@@ -94,6 +94,7 @@ export const SUTO_MODEL_TYPES = {
   '0x108E': 'S332-OPT-Relay4ch',
   '0x108f': 'DL G2',
   '0x108F': 'DL G2',
+  0x1203: 'S421',
   0x120e: 'S418-DN8',
   0x120f: 'S418-DN15',
   0x1210: 'S418-DN20',

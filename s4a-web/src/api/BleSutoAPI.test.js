@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BleSutoAPI, BleSutoManager } from './BleSutoAPI';
 import TauriSutoAPI from './TauriSutoAPI';
 
@@ -83,6 +83,21 @@ describe('BLE serial number discovery', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('identifies S421 hardware without relying on the advertised BLE name', async () => {
+    const manager = new BleSutoManager();
+    const device = makeDevice();
+    device.name = 'Flow sensor';
+    const response = manager._packPacket(1, [0x3e, 1, 0x03, 0x12, 100, 0x4a, 0xef, 0x18, 0x02]);
+    vi.spyOn(manager, 'writeAndRead').mockResolvedValue(response);
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+
+    const info = await manager._setupGattAndIdentify(device);
+
+    expect(info.device).toBe('S421');
+    expect(info.device_id).toBe(0x1203);
+    expect(info.serial_number).toBe('35188554');
+  });
+
   it('distinguishes unexpected and manual disconnects and reports the active command', async () => {
     const manager = new BleSutoManager();
     const device = makeDevice();
@@ -107,9 +122,211 @@ describe('BLE serial number discovery', () => {
 });
 
 describe('BLE command diagnostics', () => {
+  function makePacedLink() {
+    const manager = new BleSutoManager();
+    const times = [];
+    const reply = manager._packPacket(1, [0x3e, 1]);
+    const packet = manager._packPacket(1, [3, 1, 1, 0]);
+    manager.server = { connected: true, disconnect: vi.fn() };
+    const write = vi.fn().mockImplementation(async () => {
+      times.push(Date.now());
+      manager.rxBuffer.push(...reply);
+    });
+    manager.rxChar = { properties: { write: true }, writeValueWithResponse: write };
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    return { manager, times, reply, packet, write, log };
+  }
+
+  async function backOffPacedLink({ manager, times, packet, write }) {
+    await manager.writeAndRead(packet);
+    write.mockImplementationOnce(async () => { times.push(Date.now()); });
+    const rejected = expect(manager.writeAndRead(packet, 1)).rejects.toThrow('timeout');
+    await vi.runAllTimersAsync();
+    await rejected;
+  }
+
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it('cleans up all receive timers when a response arrives before the GATT write resolves', async () => {
+    vi.useFakeTimers();
+    const manager = new BleSutoManager();
+    const reply = manager._packPacket(1, [0x3e, 1]);
+    manager.server = { connected: true };
+    manager.rxChar = {
+      properties: { write: true },
+      writeValueWithResponse: vi.fn().mockImplementation(async () => {
+        manager.rxBuffer.push(...reply);
+      }),
+    };
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+
+    await expect(manager.writeAndRead(manager._packPacket(1, [3, 1, 1, 0]))).resolves.toEqual(reply);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(manager._pendingRxCallback).toBeNull();
+  });
+
+  it.each(['S463', 'S461', 'S403', 'Unknown'])('starts queued commands with a short gap regardless of model %s', async model => {
+    vi.useFakeTimers();
+    const manager = new BleSutoManager();
+    manager.systemInfo = { device_name: model };
+    manager.server = { connected: true };
+    const times = [];
+    manager.rxChar = {
+      properties: { write: true },
+      writeValueWithResponse: vi.fn().mockImplementation(async () => {
+        times.push(Date.now());
+        manager.rxBuffer.push(...manager._packPacket(1, [0x3e, 1]));
+      }),
+    };
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    const first = manager.writeAndRead(manager._packPacket(1, [3, 1, 1, 0]));
+    const second = manager.writeAndRead(manager._packPacket(1, [3, 1, 2]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(times).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(49);
+    expect(times).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([first, second]);
+    expect(times).toHaveLength(2);
+    expect(times[1] - times[0]).toBe(50);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('backs off after a closely spaced timeout without retrying or using up the next response deadline', async () => {
+    vi.useFakeTimers();
+    const manager = new BleSutoManager();
+    manager.server = { connected: true };
+    const write = vi.fn()
+      .mockImplementationOnce(async () => {
+        manager.rxBuffer.push(...manager._packPacket(1, [0x3e, 1]));
+      })
+      .mockResolvedValueOnce()
+      .mockImplementationOnce(async () => {
+        manager.rxBuffer.push(...manager._packPacket(1, [0x3e, 1]));
+      });
+    manager.rxChar = { properties: { write: true }, writeValueWithResponse: write };
+    const log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+    await manager.writeAndRead(manager._packPacket(1, [3, 1, 1, 0]), 30);
+    const first = manager.writeAndRead(manager._packPacket(1, [3, 1, 2]), 30);
+    const rejected = expect(first).rejects.toThrow('timeout');
+    const second = manager.writeAndRead(manager._packPacket(1, [3, 1, 3]), 30);
+    await vi.advanceTimersByTimeAsync(179);
+    await rejected;
+    expect(write).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(second).resolves.toEqual(manager._packPacket(1, [0x3e, 1]));
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.stringContaining('50ms -> 100ms'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('gradually recovers after valid responses without going below the minimum gap', async () => {
+    vi.useFakeTimers();
+    const link = makePacedLink();
+    const { manager, times, packet, log } = link;
+    await backOffPacedLink(link);
+    const previousFinish = Date.now();
+    times.length = 0;
+    const pending = Array.from({ length: 52 }, () => manager.writeAndRead(packet));
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+    expect(times.map((time, i) => time - (i ? times[i - 1] : previousFinish))).toEqual([
+      ...Array(10).fill(100), ...Array(10).fill(90), ...Array(10).fill(80),
+      ...Array(10).fill(70), ...Array(10).fill(60), ...Array(2).fill(50),
+    ]);
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.stringContaining('100ms -> 90ms'));
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.stringContaining('60ms -> 50ms'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['checksum', 'device error'])('does not reduce the gap based on responses with a %s failure', async failure => {
+    vi.useFakeTimers();
+    const link = makePacedLink();
+    const { manager, times, packet, reply, write, log } = link;
+    await backOffPacedLink(link);
+    times.length = 0;
+    log.mockClear();
+    const invalid = failure === 'device error' ? manager._packPacket(1, [0x3f, 1]) : [...reply];
+    if (failure === 'checksum') invalid[invalid.length - 2] ^= 1;
+    write.mockImplementation(async () => {
+      times.push(Date.now());
+      manager.rxBuffer.push(...invalid);
+    });
+    const pending = Array.from({ length: 12 }, () => manager.writeAndRead(packet));
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+    expect(times[11] - times[10]).toBe(100);
+    expect(log).not.toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.anything());
+  });
+
+  it('does not train pacing on widely spaced polls or an isolated timeout', async () => {
+    vi.useFakeTimers();
+    const link = makePacedLink();
+    const { manager, times, packet, write, log } = link;
+    await backOffPacedLink(link);
+    log.mockClear();
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      await manager.writeAndRead(packet);
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    write.mockImplementationOnce(async () => { times.push(Date.now()); });
+    const failed = manager.writeAndRead(packet, 30);
+    const rejected = expect(failed).rejects.toThrow('timeout');
+    await vi.advanceTimersByTimeAsync(30);
+    await rejected;
+    const finishedAt = Date.now();
+    const next = manager.writeAndRead(packet);
+    await vi.advanceTimersByTimeAsync(100);
+    await next;
+    expect(times.at(-1) - finishedAt).toBe(100);
+    expect(log).not.toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.anything());
+  });
+
+  it('caps timeout backoff and cautiously reduces the learned gap after recovery', async () => {
+    vi.useFakeTimers();
+    const { manager, times, packet, write, log } = makePacedLink();
+    await manager.writeAndRead(packet);
+    for (let i = 0; i < 7; i++) {
+      write.mockImplementationOnce(async () => { times.push(Date.now()); });
+      const previousFinish = Date.now();
+      const failed = manager.writeAndRead(packet, 1);
+      const rejected = expect(failed).rejects.toThrow('timeout');
+      await vi.runAllTimersAsync();
+      await rejected;
+      expect(times.at(-1) - previousFinish).toBe(Math.min(300, 50 + i * 50));
+    }
+    expect(write).toHaveBeenCalledTimes(8);
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.stringContaining('250ms -> 300ms'));
+
+    const pending = Array.from({ length: 11 }, () => manager.writeAndRead(packet));
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+    expect(times.at(-1) - times.at(-2)).toBe(290);
+    expect(log).toHaveBeenCalledWith('INFO', 'BLE_PACE', expect.stringContaining('300ms -> 290ms'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not carry a previous connection\'s learned pacing across disconnect', async () => {
+    vi.useFakeTimers();
+    const { manager, packet, write, times } = makePacedLink();
+    await manager.writeAndRead(packet);
+    write.mockResolvedValueOnce();
+    const rejected = expect(manager.writeAndRead(packet, 30)).rejects.toThrow('timeout');
+    await vi.runAllTimersAsync();
+    await rejected;
+    const rxChar = manager.rxChar;
+    await manager.disconnect();
+    manager.server = { connected: true };
+    manager.rxChar = rxChar;
+    times.length = 0;
+    const pending = [manager.writeAndRead(packet), manager.writeAndRead(packet)];
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+    expect(times[1] - times[0]).toBe(50);
   });
 
   it.each([1500, 2000, 5000])('logs and propagates a %ims timeout with the full command and frame', async (timeout) => {
@@ -155,6 +372,194 @@ describe('BLE command diagnostics', () => {
     expect(log).toHaveBeenCalledWith(
       'ERROR', 'BLE_CH', expect.stringContaining('command GET_TRANSFORMED_CHANNEL_CONFIGURATION')
     );
+  });
+});
+
+describe('S461/S463 BLE log downloads', () => {
+  const timestamp = 1700000000;
+  const u32 = (...values) => {
+    const bytes = new Uint8Array(values.length * 4);
+    const view = new DataView(bytes.buffer);
+    values.forEach((value, i) => view.setUint32(i * 4, value, true));
+    return Array.from(bytes);
+  };
+  const record = (values, time = timestamp) => {
+    const bytes = new Uint8Array(4 + values.length * 4);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, time, true);
+    values.forEach((value, i) => view.setFloat32(4 + i * 4, value, true));
+    return Array.from(bytes);
+  };
+  function fixture({ model = 'S461', meter = 0, extended = false, records = [record([60, 2, 3.25, 1.5])], overrides = {} } = {}) {
+    const manager = new BleSutoManager();
+    // Discovery fallback supplies a name but no hardware ID.
+    manager.systemInfo = { device_id: 0, device_name: `${model}-11268888` };
+    vi.spyOn(manager, 'isConnected').mockReturnValue(true);
+    const commands = [];
+    let cursor = 0;
+    vi.spyOn(manager, 'writeAndRead').mockImplementation(async packet => {
+      const command = packet.slice(2, -2);
+      commands.push(command);
+      const key = command.slice(0, 3).join(',');
+      let payload;
+      if (Object.hasOwn(overrides, key)) {
+        const override = overrides[key];
+        if (override instanceof Error) throw override;
+        payload = override;
+      } else {
+        const replies = {
+          '15,0,0': [meter, 0, 0, 0], '15,3,11': [extended ? 1 : 0],
+          '15,0,8': [14], '15,1,31': [10], '15,0,11': [24],
+          '15,1,26': [133], '15,1,29': [138], '15,1,35': [1],
+          '3,1,8': u32(0, records.length), '3,1,9': [], '3,1,4': [],
+          '3,1,1': [1], '3,1,2': u32(records.length),
+          '3,1,3': u32(timestamp, timestamp + 60 * (records.length - 1)),
+        };
+        if (key === '3,1,5') {
+          const count = new DataView(Uint8Array.from(command.slice(3)).buffer).getUint32(0, true);
+          payload = records.slice(cursor, cursor + count).flat();
+          cursor += count;
+        } else {
+          payload = replies[key];
+        }
+      }
+      if (!payload) throw new Error(`Unexpected command: ${command}`);
+      return manager._packPacket(1, [0x3e, ...payload]);
+    });
+    return { manager, commands };
+  }
+  const download = async manager => {
+    const result = manager.readS461Log(timestamp, timestamp + 3600);
+    const [value] = await Promise.all([result, vi.runAllTimersAsync()]);
+    return value;
+  };
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-15T01:20:00Z'));
+    vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each(['S461', 'S463'])('reads %s 20-byte flow records with converted forward/reverse consumption', async model => {
+    const { manager, commands } = fixture({
+      model,
+      records: [record([60, 2, 3.25, 1.5]), record([120, 3, 4.5, 2], timestamp + 60)],
+      overrides: { '15,0,8': [16], '15,1,31': [11], '15,0,11': [25] },
+    });
+    const result = await download(manager);
+    expect(result.row_count).toBe(2);
+    expect(result.filename).toBe(`SUTO_${model}_Logger_Data.csv`);
+    expect(result.csv_text).toContain('NO.Of Channels,4');
+    expect(result.csv_text).toContain('Sample Rate(sec),60');
+    expect(result.csv_text).toContain('14-11-2023 22:13:20,1000.0,394,3250,1500');
+    expect(result.csv_text).toContain('Date Time,Flow - l/min,Velocity - ft/min,Consumption - l,Consumption Reverse - l');
+    expect(commands.filter(c => c[0] === 15)).toEqual([
+      [15, 0, 0, 0], [15, 0, 8, 0], [15, 1, 31, 0], [15, 0, 11, 0],
+    ]);
+    expect(commands.some(c => c[0] === 9)).toBe(false);
+    expect(commands).toContainEqual([3, 1, 4, 0, 0, 0, 0]);
+    expect(commands.find(c => c[2] === 9)).toEqual([3, 1, 9, 1, ...u32(Math.floor(Date.now() / 1000))]);
+  });
+
+  it('reads S461 basic 28-byte energy records without unnecessary consumption queries', async () => {
+    const { manager, commands } = fixture({ meter: 1, records: [record([60, 2, 1.5, 10, 2, 3])] });
+    const result = await download(manager);
+    expect(result.csv_text).toContain('NO.Of Channels,6');
+    expect(result.csv_text).toContain('14-11-2023 22:13:20,1.50,2.0,3.0,10.0,60.0,2.00');
+    expect(commands).toContainEqual([15, 3, 11, 0]);
+    expect(commands).not.toContainEqual([15, 0, 11, 0]);
+    expect(result.csv_text).not.toContain('Consumption');
+  });
+
+  it.each(['S461', 'S463'])('reads %s extended 44-byte energy records with Fahrenheit and energy conversion', async model => {
+    const { manager, commands } = fixture({
+      model, meter: 1, extended: true,
+      records: [record([60, 2, 3.25, 1.5, 1.5, 10, 2, 3, 20, 15])],
+      overrides: { '15,1,26': [102], '15,1,29': [105], '15,1,35': [2] },
+    });
+    const result = await download(manager);
+    expect(result.csv_text).toContain('NO.Of Channels,10');
+    expect(result.csv_text).toContain('14-11-2023 22:13:20,416.7,555.6,833.4,18.0,60.0,2.00,3.3,1.5,68.0,59.0');
+    expect(result.csv_text).toContain(`1,Energy Flow,${model},kW,0.1,Location 1/Energy Flow`);
+    expect(result.csv_text).toContain('Temperature Outlet - \u00b0F');
+    if (model === 'S463') expect(commands).not.toContainEqual([15, 3, 11, 0]);
+    else expect(commands).toContainEqual([15, 3, 11, 0]);
+  });
+
+  it('reads bounded batches and reports completed progress only after all records are downloaded', async () => {
+    const { manager, commands } = fixture({
+      records: Array.from({ length: 11 }, (_, i) => record([i, 2, 3, 4], timestamp + i * 60)),
+    });
+    const progress = vi.fn();
+    const pending = manager.readS461Log(timestamp, timestamp + 3600, progress);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(result.row_count).toBe(11);
+    expect(commands.filter(c => c[0] === 3 && c[2] === 5)).toEqual([
+      [3, 1, 5, ...u32(9)], [3, 1, 5, ...u32(2)],
+    ]);
+    expect(progress).toHaveBeenLastCalledWith(100, { current: 11, total: 11 });
+  });
+
+  it.each([[], Array(19).fill(0), Array(28).fill(0), Array(40).fill(0)].map(payload => ({ payload })))('rejects empty, truncated, wrong-layout or oversized batches', async ({ payload }) => {
+    const { manager } = fixture({ overrides: { '3,1,5': payload } });
+    await expect(download(manager)).rejects.toThrow('Invalid S461 log batch');
+  });
+
+  it('preserves invalid-value markers instead of applying unit conversions to them', async () => {
+    const { manager } = fixture({ records: [record([NaN, Infinity, -8888, -9999])] });
+    expect((await download(manager)).csv_text).toContain('14-11-2023 22:13:20,-9999.0,-9999.0,-9999.0,-9999.0');
+  });
+
+  it('does not return a successful partial export when a later batch fails', async () => {
+    const { manager } = fixture({
+      records: Array.from({ length: 10 }, (_, i) => record([i, 2, 3, 4], timestamp + i * 60)),
+    });
+    const write = manager.writeAndRead.getMockImplementation();
+    let batches = 0;
+    manager.writeAndRead.mockImplementation(async packet => {
+      if (packet[2] === 3 && packet[4] === 5 && ++batches === 2) throw new Error('Connection lost');
+      return write(packet);
+    });
+    const progress = vi.fn();
+    const pending = manager.readS461Log(timestamp, timestamp + 3600, progress);
+    const assertion = expect(pending).rejects.toThrow('Connection lost');
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(progress).not.toHaveBeenCalledWith(100, expect.anything());
+  });
+
+  it('excludes records outside the requested time range from the exported count and dates', async () => {
+    const { manager } = fixture({
+      records: [record([1, 2, 3, 4], 0), record([5, 6, 7, 8]), record([9, 10, 11, 12], timestamp + 3601)],
+    });
+    const result = await download(manager);
+    expect(result.row_count).toBe(1);
+    expect(result.csv_text).toContain('NO.Of Records,1');
+    expect(result.csv_text).toContain('Start Date Time,14-11-2023 22:13:20');
+    expect(result.csv_text).toContain('End Date Time,14-11-2023 22:13:20');
+  });
+
+  it.each([
+    ['3,1,8', [1], 'time position'],
+    ['15,0,0', [255], 'meter type'],
+    ['15,0,8', [255], 'flow unit index'],
+    ['15,0,8', [], 'setting'],
+  ])('rejects invalid metadata from command %s before reading records', async (key, payload, message) => {
+    const { manager, commands } = fixture({ overrides: { [key]: payload } });
+    await expect(download(manager)).rejects.toThrow(message);
+    expect(commands.some(c => c[0] === 3 && c[2] === 5)).toBe(false);
+  });
+
+  it('uses the S46x logger-status read flag and does not mistake the record count for an interval', async () => {
+    const { manager, commands } = fixture({ records: [[], [], []] });
+    expect(await manager.getLoggerStatus()).toEqual({
+      enabled: true, recorded_count: 3, start_time: timestamp, end_time: timestamp + 120, package_interval: 60,
+    });
+    expect(commands).toEqual([[3, 1, 1, 0], [3, 1, 2], [3, 1, 3]]);
   });
 });
 

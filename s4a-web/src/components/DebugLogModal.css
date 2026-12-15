@@ -127,6 +127,7 @@
 
 .debug-log-filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -306,4 +307,29 @@
 .hex-bytes {
   word-break: break-all;
   letter-spacing: 0.05em;
+}
+
+.command-log-line {
+  padding: 8px 0;
+}
+
+.badge-success {
+  background: rgba(0, 172, 134, 0.15);
+  color: #00ac86;
+}
+
+.command-failure {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 8px;
+  width: 100%;
+  color: #fca5a5;
+  font-size: 11px;
+}
+
+.command-failure code,
+.command-failure span {
+  font-family: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

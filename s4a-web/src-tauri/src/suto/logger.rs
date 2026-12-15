@@ -4,7 +4,7 @@
 //! and bridge to standard Rust `log` crate. Exposes log entries to the UI via Tauri IPC.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -14,6 +14,57 @@ use std::time::SystemTime;
 
 const MAX_LOG_ENTRIES: usize = 1000;
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(1);
+static COMMAND_COUNTER: AtomicU64 = AtomicU64::new(1);
+static COMMAND_NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/api/sutoCommandNames.json"))
+        .expect("Embedded SUTO command names must be valid JSON")
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CommandStatus {
+    Running,
+    Success,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CommandSendState {
+    NotSent,
+    Unconfirmed,
+    Sent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandLog {
+    pub id: String,
+    pub name: String,
+    pub status: CommandStatus,
+    pub send_state: CommandSendState,
+    pub tx: Vec<u8>,
+    pub rx: Vec<u8>,
+    pub error: Option<String>,
+}
+
+impl CommandLog {
+    pub fn new(packet: &[u8]) -> Self {
+        let payload = packet.get(2..packet.len().saturating_sub(2)).unwrap_or_default();
+        let key = payload.iter().take(3)
+            .map(|byte| format!("{:02x}", byte))
+            .collect::<Vec<_>>().join(" ");
+        Self {
+            id: format!("native-{}", COMMAND_COUNTER.fetch_add(1, Ordering::Relaxed)),
+            name: COMMAND_NAMES.get(&key).cloned()
+                .unwrap_or_else(|| format!("UNKNOWN_COMMAND ({})", key.to_uppercase())),
+            status: CommandStatus::Running,
+            send_state: CommandSendState::NotSent,
+            tx: packet.to_vec(),
+            rx: Vec::new(),
+            error: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SutoLogEntry {
@@ -23,6 +74,8 @@ pub struct SutoLogEntry {
     pub tag: String,
     pub message: String,
     pub hex_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandLog>,
 }
 
 static LOG_BUFFER: LazyLock<Mutex<VecDeque<SutoLogEntry>>> =
@@ -110,6 +163,50 @@ pub fn format_hex(data: &[u8]) -> String {
 }
 
 pub fn log_event(level: &str, tag: &str, message: &str, hex_bytes: Option<&[u8]>) {
+    store_event(level, tag, message, hex_bytes, None);
+}
+
+pub fn log_command_event(command: &CommandLog) {
+    let status = match command.status {
+        CommandStatus::Running => "RUNNING",
+        CommandStatus::Success => "SUCCESS",
+        CommandStatus::Failed => "FAILED",
+    };
+    let mut message = format!("{} {}", command.name, status);
+    if command.status == CommandStatus::Failed {
+        let full_hex = |bytes: &[u8]| bytes.iter()
+            .map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
+        let state = match command.send_state {
+            CommandSendState::NotSent => " (Not sent)",
+            CommandSendState::Unconfirmed => " (Transmission not confirmed)",
+            CommandSendState::Sent => "",
+        };
+        let rx = if command.rx.is_empty() {
+            "No response".to_string()
+        } else {
+            full_hex(&command.rx)
+        };
+        message.push_str(&format!(
+            "\nTX: {}{}\nRX: {}\nReason: {}",
+            full_hex(&command.tx), state, rx, command.error.as_deref().unwrap_or("Unknown error")
+        ));
+    }
+    store_event(
+        if command.status == CommandStatus::Failed { "ERROR" } else { "INFO" },
+        "COMMAND",
+        &message,
+        None,
+        Some(command.clone()),
+    );
+}
+
+fn store_event(
+    level: &str,
+    tag: &str,
+    message: &str,
+    hex_bytes: Option<&[u8]>,
+    command: Option<CommandLog>,
+) {
     let id = LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let timestamp = get_iso_timestamp();
     let hex_data = hex_bytes.map(format_hex);
@@ -172,6 +269,7 @@ pub fn log_event(level: &str, tag: &str, message: &str, hex_bytes: Option<&[u8]>
         tag: tag.to_string(),
         message: message.to_string(),
         hex_data,
+        command,
     };
 
     if let Ok(mut buf) = LOG_BUFFER.lock() {
@@ -209,13 +307,12 @@ mod tests {
 
     #[test]
     fn test_logger_buffer_and_hex() {
-        clear_logs();
         let test_bytes = [0x3A, 0x01, 0x03, 0x00, 0x04];
         log_event("INFO", "TEST", "Testing logger functionality", Some(&test_bytes));
 
         let logs = get_logs(0);
         assert!(!logs.is_empty());
-        let last = logs.last().unwrap();
+        let last = logs.iter().rev().find(|entry| entry.tag == "TEST").unwrap();
         assert_eq!(last.tag, "TEST");
         assert_eq!(last.level, "INFO");
         assert_eq!(last.hex_data.as_deref(), Some("3A 01 03 00 04"));

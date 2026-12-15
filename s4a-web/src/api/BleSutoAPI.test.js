@@ -2,6 +2,115 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { BleSutoAPI, BleSutoManager } from './BleSutoAPI';
 import TauriSutoAPI from './TauriSutoAPI';
 
+describe('BLE structured command diagnostics', () => {
+  let log;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    log = vi.spyOn(TauriSutoAPI, 'logClientEvent').mockResolvedValue();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function makeLink() {
+    const manager = new BleSutoManager();
+    manager.server = { connected: true };
+    const write = vi.fn();
+    manager.rxChar = { properties: { write: true }, writeValueWithResponse: write };
+    return { manager, write };
+  }
+
+  const commandEvents = (log) => log.mock.calls
+    .filter(([, tag]) => tag === 'COMMAND').map(([, , , command]) => command);
+
+  it('records one start and result per queued command with independent correlation IDs', async () => {
+    const { manager, write } = makeLink();
+    write.mockImplementation(async () => {
+      manager.rxBuffer.push(...manager._packPacket(1, [0x3e, 1, 2, 3, 4]));
+    });
+    const first = manager.sendCommand(1, 0xff, 3);
+    const second = manager.sendCommand(1, 0xff, 7);
+    await vi.runAllTimersAsync();
+    await Promise.all([first, second]);
+
+    const events = commandEvents(log);
+    expect(events.map(event => event.status)).toEqual(['RUNNING', 'SUCCESS', 'RUNNING', 'SUCCESS']);
+    expect(events[0].name).toBe('GET_SERIAL_NUMBER');
+    expect(events[2].name).toBe('GET_DEVICE_ID');
+    expect(events[0].id).toBe(events[1].id);
+    expect(events[2].id).toBe(events[3].id);
+    expect(events[0].id).not.toBe(events[2].id);
+    expect(events[0].status).toBe('RUNNING');
+    expect(events[1].rx).toEqual([]);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['checksum', 'rejection', 'partial', 'timeout', 'write', 'disconnect'])(
+    'retains exact failed-command bytes for %s failures',
+    async (failure) => {
+      const { manager, write } = makeLink();
+      let response = [];
+      if (failure === 'checksum') {
+        response = manager._packPacket(1, [0x3e, ...Array(80).fill(0x5a)]);
+        response[response.length - 2] ^= 1;
+      } else if (failure === 'rejection') {
+        response = manager._packPacket(1, [0x3f]);
+      } else if (failure === 'partial' || failure === 'disconnect') {
+        response = [1, 9, 0x3e, 0x4a];
+      }
+      write.mockImplementation(async () => {
+        if (failure === 'write') throw new Error('GATT write failed');
+        manager.rxBuffer.push(...response);
+        if (failure === 'disconnect') manager.server.connected = false;
+      });
+
+      const rejected = expect(manager.sendCommand(1, 0xff, 3)).rejects.toThrow();
+      await vi.runAllTimersAsync();
+      await rejected;
+
+      const [started, finished] = commandEvents(log);
+      expect(finished.id).toBe(started.id);
+      expect(finished.status).toBe('FAILED');
+      expect(finished.tx).toEqual(manager._packPacket(1, [1, 0xff, 3]));
+      expect(finished.rx).toEqual(response);
+      expect(finished.send_state).toBe(failure === 'write' ? 'UNCONFIRMED' : 'SENT');
+      expect(finished.error).toEqual(expect.any(String));
+      expect(finished.error.length).toBeGreaterThan(0);
+      expect(write).toHaveBeenCalledTimes(1);
+      if (failure === 'partial') expect(finished.error).toContain('partial response');
+    }
+  );
+
+  it('marks disconnected requests as not sent without attaching stale receive bytes', async () => {
+    const { manager, write } = makeLink();
+    manager.server.connected = false;
+    manager.rxBuffer = [1, 6, 0x3e, 1, 0xba, 0];
+    await expect(manager.sendCommand(1, 0xff, 3)).rejects.toThrow('not connected');
+    const [finished] = commandEvents(log);
+    expect(finished.status).toBe('FAILED');
+    expect(finished.send_state).toBe('NOT_SENT');
+    expect(finished.rx).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('does not claim the full frame was sent after a disconnect between write chunks', async () => {
+    const { manager, write } = makeLink();
+    write.mockImplementation(async () => { manager.server.connected = false; });
+    const packet = manager._packPacket(1, [9, 3, 0x3f, ...Array(40).fill(1)]);
+    const rejected = expect(manager.writeAndRead(packet)).rejects.toThrow('disconnected during transmission');
+    await vi.runAllTimersAsync();
+    await rejected;
+    const [, finished] = commandEvents(log);
+    expect(finished.status).toBe('FAILED');
+    expect(finished.send_state).toBe('UNCONFIRMED');
+    expect(finished.tx).toEqual(packet);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('BLE serial number discovery', () => {
   afterEach(() => vi.restoreAllMocks());
 

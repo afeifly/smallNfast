@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import intl from 'react-intl-universal';
 import TauriSutoAPI from '../api/TauriSutoAPI';
 import { getBrandConfig } from '../util/brand';
+import { formatCommandBytes, formatCommandLog } from '../api/commandLog';
 import './DebugLogModal.css';
 
 export default function DebugLogModal({ isOpen, onClose }) {
@@ -48,16 +49,27 @@ export default function DebugLogModal({ isOpen, onClose }) {
     };
   }, [isOpen]);
 
-  // Auto scroll to bottom
   useEffect(() => {
     if (autoScroll && logContainerRef.current) {
-      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+      logContainerRef.current.scrollTop = 0;
     }
-  }, [logs, autoScroll]);
+  }, [logs, autoScroll, filterLevel]);
 
   if (!isOpen) return null;
 
-  const filteredLogs = logs.filter(entry => {
+  let sourceLogs = logs;
+  if (filterLevel === 'COMMAND') {
+    const commands = new Map();
+    for (const entry of logs) {
+      if (!entry.command) continue;
+      const previous = commands.get(entry.command.id);
+      if (!previous || previous.command.status === 'RUNNING') {
+        commands.set(entry.command.id, entry);
+      }
+    }
+    sourceLogs = [...commands.values()];
+  }
+  const filteredLogs = sourceLogs.filter(entry => {
     if (filterLevel === 'ERROR' && entry.level !== 'ERROR') return false;
     if (filterLevel === 'WARN' && entry.level !== 'WARN' && entry.level !== 'ERROR') return false;
     if (filterLevel === 'COMM' && !entry.tag.startsWith('USB') && !entry.tag.startsWith('TCP') && !entry.tag.startsWith('BLE') && !entry.tag.startsWith('COMM') && !entry.tag.startsWith('SUTO')) return false;
@@ -72,13 +84,13 @@ export default function DebugLogModal({ isOpen, onClose }) {
       return matchMsg || matchTag || matchHex;
     }
     return true;
-  });
+  }).reverse();
 
   const handleCopyAll = () => {
     const text = filteredLogs
       .map(
         l =>
-          `[${l.timestamp}] [${l.level.padEnd(5)}] [${l.tag.padEnd(8)}] ${l.message}${
+          `[${l.timestamp}] [${l.level.padEnd(5)}] [${l.tag.padEnd(8)}] ${l.command ? formatCommandLog(l.command) : l.message}${
             l.hex_data ? `\n  HEX: ${l.hex_data}` : ''
           }`
       )
@@ -129,7 +141,7 @@ export default function DebugLogModal({ isOpen, onClose }) {
         {/* Controls Toolbar */}
         <div className="debug-log-toolbar">
           <div className="debug-log-filters">
-            {['ALL', 'COMM', 'FILE', 'APP', 'WARN', 'ERROR'].map(lvl => (
+            {['ALL', 'COMMAND', 'COMM', 'FILE', 'APP', 'WARN', 'ERROR'].map(lvl => (
               <button
                 key={lvl}
                 className={`filter-btn ${filterLevel === lvl ? 'active' : ''}`}
@@ -137,6 +149,8 @@ export default function DebugLogModal({ isOpen, onClose }) {
               >
                 {lvl === 'ALL'
                   ? (intl.get('DBG_FILTER_ALL') || 'All Logs')
+                  : lvl === 'COMMAND'
+                  ? (intl.get('DBG_FILTER_COMMANDS') || 'Commands Only')
                   : lvl === 'COMM'
                   ? (intl.get('DBG_FILTER_COMM') || 'Hardware & Comm')
                   : lvl === 'FILE'
@@ -181,10 +195,40 @@ export default function DebugLogModal({ isOpen, onClose }) {
         <div className="debug-log-console" ref={logContainerRef}>
           {filteredLogs.length === 0 ? (
             <div className="debug-log-empty">
-              {intl.get('DBG_EMPTY_STATE') || 'No logs captured yet. Try clicking "Detect & Connect Device" to begin recording USB communication.'}
+              {filterLevel === 'COMMAND'
+                ? (intl.get('DBG_COMMAND_EMPTY') || 'No commands captured yet.')
+                : (intl.get('DBG_EMPTY_STATE') || 'No logs captured yet. Try clicking "Detect & Connect Device" to begin recording USB communication.')}
             </div>
           ) : (
             filteredLogs.map(entry => {
+              if (filterLevel === 'COMMAND') {
+                const command = entry.command;
+                const failed = command.status === 'FAILED';
+                const status = command.status === 'RUNNING'
+                  ? (intl.get('DBG_COMMAND_RUNNING') || 'RUNNING')
+                  : failed ? (intl.get('DBG_COMMAND_FAILED') || 'FAILED') : (intl.get('DBG_COMMAND_SUCCESS') || 'SUCCESS');
+                const sendState = command.send_state === 'NOT_SENT'
+                  ? (intl.get('DBG_COMMAND_NOT_SENT') || 'Not sent')
+                  : command.send_state === 'UNCONFIRMED' ? (intl.get('DBG_COMMAND_UNCONFIRMED') || 'Transmission not confirmed') : '';
+                return (
+                  <div key={command.id} className={`log-line command-log-line ${failed ? 'lvl-error' : ''}`}>
+                    <span className="log-message">{command.name}</span>
+                    <span className={`log-badge ${failed ? 'badge-error' : command.status === 'SUCCESS' ? 'badge-success' : 'badge-warn'}`}>
+                      {status}
+                    </span>
+                    {failed && (
+                      <div className="command-failure">
+                        <strong>TX:</strong>
+                        <code>{formatCommandBytes(command.tx)}{sendState ? ` (${sendState})` : ''}</code>
+                        <strong>RX:</strong>
+                        <code>{formatCommandBytes(command.rx) || intl.get('DBG_COMMAND_NO_RESPONSE') || 'No response'}</code>
+                        <strong>{intl.get('DBG_COMMAND_REASON') || 'Reason:'}</strong>
+                        <span>{command.error}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
               const lvlClass = `lvl-${entry.level.toLowerCase()}`;
               return (
                 <div key={entry.id} className={`log-line ${lvlClass}`}>

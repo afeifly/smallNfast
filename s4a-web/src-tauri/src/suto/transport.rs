@@ -3,7 +3,7 @@
 //! Defines the common transport interface. Transports (USB, Ethernet, RS485, BLE)
 //! implement this trait so the protocol engine remains decoupled from the medium.
 
-use super::logger::log_event;
+use super::logger::{log_event, log_command_event, CommandLog, CommandStatus, CommandSendState};
 use super::protocol::calculate_checksum;
 use std::time::{Duration, Instant};
 
@@ -161,16 +161,26 @@ pub trait SutoTransport: Send + Sync {
         } else {
             false
         };
+        let mut command = CommandLog::new(packet);
+        log_command_event(&command);
         let mut outcome = CommandOutcome::Other;
-        let result = exchange(self, packet, timeout_ms, &mut outcome);
+        let result = exchange(self, packet, timeout_ms, &mut outcome, &mut command);
+        let response_error = match &result {
+            Ok(response) => validate_command_response(response).err(),
+            Err(error) => Some(error.clone()),
+        };
+        command.error = command.error.or(response_error);
+        command.status = if command.error.is_some() { CommandStatus::Failed } else { CommandStatus::Success };
+        if command.status == CommandStatus::Success {
+            outcome = CommandOutcome::ValidResponse;
+            command.tx.clear();
+        } else if let Ok(response) = &result {
+            command.rx = response.clone();
+        }
         if let Some(pacing) = self.ble_command_pacing() {
-            if let Ok(response) = &result {
-                if is_valid_pacing_response(response) {
-                    outcome = CommandOutcome::ValidResponse;
-                }
-            }
             pacing.finish(Instant::now(), closely_spaced, outcome);
         }
+        log_command_event(&command);
         result
     }
 }
@@ -180,6 +190,7 @@ fn exchange<T: SutoTransport + ?Sized>(
     packet: &[u8],
     timeout_ms: u32,
     outcome: &mut CommandOutcome,
+    command: &mut CommandLog,
 ) -> Result<Vec<u8>, String> {
     log_event(
         "INFO",
@@ -189,12 +200,20 @@ fn exchange<T: SutoTransport + ?Sized>(
     );
 
     let write_timeout = timeout_ms.min(2500).max(1500);
-    transport.write(packet, write_timeout)?;
+    if transport.is_open() {
+        command.send_state = CommandSendState::Unconfirmed;
+    }
+    let written = transport.write(packet, write_timeout)?;
+    if written == packet.len() {
+        command.send_state = CommandSendState::Sent;
+    } else {
+        command.error = Some(format!("Incomplete write: {} of {} bytes confirmed", written, packet.len()));
+    }
 
     let start = Instant::now();
     let timeout = Duration::from_millis(timeout_ms as u64);
     let inter_chunk_idle = Duration::from_millis(INTER_CHUNK_IDLE_MS);
-    let mut acc = Vec::new();
+    let acc = &mut command.rx;
     let mut last_rx: Option<Instant> = None;
 
     while start.elapsed() < timeout {
@@ -232,6 +251,7 @@ fn exchange<T: SutoTransport + ?Sized>(
                 }
             }
             Err(e) => {
+                command.error = Some(e.clone());
                 if acc.is_empty() {
                     log_event("WARN", "COMM_RX", &format!("Transport read error: {}", e), None);
                     return Err(e);
@@ -251,6 +271,9 @@ fn exchange<T: SutoTransport + ?Sized>(
         log_event("WARN", "COMM_RX", &msg, None);
         Err(msg)
     } else {
+        if !is_response_complete(acc) && start.elapsed() >= timeout {
+            command.error = Some(format!("Response timeout after {}ms (partial response)", timeout_ms));
+        }
         log_event(
             "INFO",
             "COMM_RX",
@@ -261,34 +284,35 @@ fn exchange<T: SutoTransport + ?Sized>(
             ),
             Some(&acc),
         );
-        Ok(acc)
+        Ok(std::mem::take(acc))
     }
 }
 
-fn is_valid_pacing_response(raw: &[u8]) -> bool {
+fn validate_command_response(raw: &[u8]) -> Result<(), String> {
     if !is_response_complete(raw) {
-        return false;
+        return Err("Incomplete response".into());
     }
     let mut offset = 0;
     while offset < raw.len() {
         let Some(header) = raw.get(offset..offset + 2) else {
-            return false;
+            return Err("Incomplete response header".into());
         };
         let length = header[1] as usize;
         if length < if offset == 0 { 5 } else { 4 } {
-            return false;
+            return Err("Invalid response frame length".into());
         }
         let Some(frame) = raw.get(offset..offset + length) else {
-            return false;
+            return Err("Truncated response frame".into());
         };
-        if (offset == 0 && frame[2] != 0x3e)
-            || calculate_checksum(frame, length - 2) != frame[length - 2]
-        {
-            return false;
+        if calculate_checksum(frame, length - 2) != frame[length - 2] {
+            return Err(format!("Checksum mismatch in response frame at byte {}", offset));
+        }
+        if offset == 0 && frame[2] != 0x3e {
+            return Err(format!("Device returned error status: 0x{:02X}", frame[2]));
         }
         offset += length;
     }
-    true
+    Ok(())
 }
 
 /// Helper to determine if a single-frame or multi-frame CS-Bus / DS310 response is fully received.
@@ -333,11 +357,13 @@ mod tests {
         write_err: Option<String>,
         pacing: Option<BleCommandPacing>,
         writes: Vec<(Instant, u32)>,
+        after_reply_err: Option<String>,
+        closed: bool,
     }
 
     impl SutoTransport for MockSlowTransport {
         fn is_open(&self) -> bool {
-            true
+            !self.closed
         }
         fn ble_command_pacing(&mut self) -> Option<&mut BleCommandPacing> {
             self.pacing.as_mut()
@@ -353,6 +379,11 @@ mod tests {
             self.read_calls += 1;
             if let Some(ref e) = self.hard_read_err {
                 return Err(e.clone());
+            }
+            if self.reply.is_empty() {
+                if let Some(ref e) = self.after_reply_err {
+                    return Err(e.clone());
+                }
             }
             if self.read_calls <= self.empty_reads_before_reply {
                 std::thread::sleep(Duration::from_millis(5));
@@ -515,13 +546,13 @@ mod tests {
                 ..Default::default()
             };
             let mut outcome = CommandOutcome::Other;
-            assert!(exchange(&mut transport, &[1], 20, &mut outcome).is_err());
+            assert!(exchange(&mut transport, &[1], 20, &mut outcome, &mut CommandLog::new(&[1])).is_err());
             assert!(matches!(outcome, CommandOutcome::Other));
             assert_eq!(transport.writes.len(), 1);
         }
         let mut transport = MockSlowTransport::default();
         let mut outcome = CommandOutcome::Other;
-        assert!(exchange(&mut transport, &[1], 1, &mut outcome).is_err());
+        assert!(exchange(&mut transport, &[1], 1, &mut outcome, &mut CommandLog::new(&[1])).is_err());
         assert!(matches!(outcome, CommandOutcome::NoResponseTimeout));
         assert_eq!(transport.writes.len(), 1);
     }
@@ -529,13 +560,94 @@ mod tests {
     #[test]
     fn test_ble_pacing_validates_every_response_frame() {
         let response = pack_frames(1, &[7; 220]);
-        assert!(is_valid_pacing_response(&response));
+        assert!(validate_command_response(&response).is_ok());
         let mut corrupt = response.clone();
         corrupt[195] ^= 1;
-        assert!(!is_valid_pacing_response(&corrupt));
-        assert!(!is_valid_pacing_response(&response[..192]));
+        assert!(validate_command_response(&corrupt).is_err());
+        assert!(validate_command_response(&response[..192]).is_err());
         let mut trailing = response;
         trailing.push(1);
-        assert!(!is_valid_pacing_response(&trailing));
+        assert!(validate_command_response(&trailing).is_err());
+    }
+
+    fn captured_command_events(packet: &[u8]) -> Vec<CommandLog> {
+        let logs = super::super::logger::get_logs(0);
+        let id = &logs.iter().rev().filter_map(|entry| entry.command.as_ref())
+            .find(|command| command.tx == packet && command.status == CommandStatus::Running)
+            .expect("command start must be logged").id;
+        logs.iter().filter_map(|entry| entry.command.as_ref())
+            .filter(|command| &command.id == id).cloned().collect()
+    }
+
+    #[test]
+    fn test_command_results_preserve_exact_failure_frames() {
+        let mut payload = vec![1, 0xff, 3];
+        payload.extend_from_slice(&[0x5a; 80]);
+        let packet = pack_packet(0x71, &payload);
+        let valid = pack_frames(0x71, &[0x5a; 100]);
+        let mut bad_checksum = valid.clone();
+        let checksum_index = bad_checksum.len() - 2;
+        bad_checksum[checksum_index] ^= 1;
+        for (response, reason) in [
+            (valid, None),
+            (bad_checksum, Some("Checksum mismatch")),
+            (pack_packet(0x71, &[0x3f]), Some("error status")),
+            (vec![0x71, 9, 0x3e, 1], Some("partial response")),
+            (Vec::new(), Some("Communication timeout")),
+        ] {
+            let mut transport = MockSlowTransport { reply: response.clone(), ..Default::default() };
+            let _result = transport.write_and_read(&packet, 5);
+            let events = captured_command_events(&packet);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].status, CommandStatus::Running);
+            assert_eq!(events[0].name, "GET_SERIAL_NUMBER");
+            let finished = &events[1];
+            assert_eq!(finished.send_state, CommandSendState::Sent);
+            if let Some(reason) = reason {
+                assert_eq!(finished.status, CommandStatus::Failed);
+                assert!(finished.error.as_ref().unwrap().contains(reason));
+                assert_eq!(finished.tx, packet);
+                assert_eq!(finished.rx, response);
+                assert_eq!(serde_json::to_value(finished).unwrap()["status"], "FAILED");
+            } else {
+                assert_eq!(finished.status, CommandStatus::Success);
+                assert!(finished.tx.is_empty());
+                assert!(finished.rx.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_command_failures_distinguish_partial_rx_and_unconfirmed_writes() {
+        let packet = pack_packet(0x72, &[0xaa, 0xbb, 0xcc]);
+        let partial = vec![0x72, 9, 0x3e];
+        let mut transport = MockSlowTransport {
+            reply: partial.clone(),
+            after_reply_err: Some("BLE disconnected".into()),
+            ..Default::default()
+        };
+        assert_eq!(transport.write_and_read(&packet, 100).unwrap(), partial);
+        let events = captured_command_events(&packet);
+        let finished = &events[1];
+        assert_eq!(finished.status, CommandStatus::Failed);
+        assert_eq!(finished.rx, partial);
+        assert_eq!(finished.error.as_deref(), Some("BLE disconnected"));
+        assert_eq!(finished.name, "UNKNOWN_COMMAND (AA BB CC)");
+
+        for closed in [false, true] {
+            let mut transport = MockSlowTransport {
+                closed,
+                write_err: Some("Write failed".into()),
+                ..Default::default()
+            };
+            assert!(transport.write_and_read(&packet, 5).is_err());
+            let events = captured_command_events(&packet);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].status, CommandStatus::Failed);
+            assert_eq!(events[1].tx, packet);
+            assert!(events[1].rx.is_empty());
+            assert_eq!(events[1].send_state, if closed { CommandSendState::NotSent } else { CommandSendState::Unconfirmed });
+            assert_eq!(transport.writes.len(), 1);
+        }
     }
 }

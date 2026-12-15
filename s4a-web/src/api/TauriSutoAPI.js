@@ -2142,20 +2142,22 @@ export const TauriSutoAPI = {
   },
 
   /** Write a client-side event to the unified SUTO log */
-  async logClientEvent(level, tag, message) {
+  async logClientEvent(level, tag, message, command) {
     if (!hasTauri()) {
       window._mockSutoLogs = window._mockSutoLogs || [];
       window._mockSutoLogs.push({
-        id: Date.now(),
+        id: Math.max(Date.now(), (window._mockSutoLogs.at(-1)?.id || 0) + 1),
         timestamp: new Date().toISOString(),
         level,
         tag,
         message,
         hex_data: null,
+        ...(command ? { command } : {}),
       });
+      if (window._mockSutoLogs.length > 1000) window._mockSutoLogs.splice(0, window._mockSutoLogs.length - 1000);
       return;
     }
-    return await invoke('suto_log_client_event', { level, tag, message });
+    return await invoke('suto_log_client_event', { level, tag, message, ...(command ? { command } : {}) });
   },
   /** Open native OS file picker to select a CSD or CSV file */
   async pickFile() {

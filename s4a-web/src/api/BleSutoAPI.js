@@ -12,6 +12,8 @@
 import TauriSutoAPI from './TauriSutoAPI';
 import { resolveChannelResolution } from '../util/resolution';
 import { readS46xLog, readS46xLoggerStatus } from './s46xLogger';
+import commandNames from './sutoCommandNames.json';
+import { createCommandLog, formatCommandLog } from './commandLog';
 
 // SUTO Official Hardware Bluetooth Low Energy (BLE) UUID Configurations
 // Reference: /Users/ex/project/suto_flutter_series/suto_lib/lib/communication/ble/ble_device.dart
@@ -637,6 +639,7 @@ export class BleSutoManager {
   async writeAndRead(packet, timeoutMs = 3000) {
     if (!this.isConnected()) {
       const error = new Error(this._commandFailureMessage(packet, new Error('BLE device not connected')));
+      this._logCommand({ ...createCommandLog(packet), status: 'FAILED', error: 'BLE device not connected' });
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', error.message);
       throw error;
     }
@@ -645,6 +648,7 @@ export class BleSutoManager {
     let releaseLock;
     this._bleLock = new Promise(resolve => { releaseLock = resolve; });
     let closelySpaced = false;
+    let command;
 
     try {
       await prevLock.catch(() => {});
@@ -655,14 +659,26 @@ export class BleSutoManager {
         closelySpaced = Date.now() - this._lastCommandFinishedAt <= this._commandGapMs + 10;
       }
       this._activePacket = packet;
-      const response = await this._executeWriteAndRead(packet, timeoutMs);
-      if (this._getResponseError(response)) {
+      command = createCommandLog(packet);
+      this._logCommand(command);
+      const response = await this._executeWriteAndRead(packet, timeoutMs, command);
+      const responseError = this._getResponseError(response);
+      command.error ||= responseError?.message || null;
+      command.status = command.error ? 'FAILED' : 'SUCCESS';
+      command.send_state = 'SENT';
+      command.rx = command.error ? Array.from(response) : [];
+      if (!command.error) command.tx = [];
+      if (responseError) {
         this._pacedSuccesses = 0;
       } else if (closelySpaced && ++this._pacedSuccesses >= BLE_GAP_RECOVERY_RESPONSES) {
         this._adjustCommandGap(Math.max(BLE_MIN_COMMAND_GAP_MS, this._commandGapMs - 10), '10 valid closely spaced responses');
       }
       return response;
     } catch (error) {
+      if (command) {
+        command.status = 'FAILED';
+        command.error = error?.message || String(error);
+      }
       this._pacedSuccesses = 0;
       if (closelySpaced && error instanceof BleResponseTimeoutError) {
         this._adjustCommandGap(Math.min(BLE_MAX_COMMAND_GAP_MS, this._commandGapMs + BLE_GAP_BACKOFF_MS), 'response timeout after a closely spaced command');
@@ -671,10 +687,24 @@ export class BleSutoManager {
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', message);
       throw new Error(message, { cause: error });
     } finally {
+      if (command) this._logCommand(command);
       if (this._activePacket) this._lastCommandFinishedAt = Date.now();
       this._activePacket = null;
       releaseLock();
     }
+  }
+
+  _logCommand(command) {
+    const snapshot = { ...command, tx: [...command.tx], rx: [...command.rx] };
+    TauriSutoAPI.logClientEvent(
+      command.status === 'FAILED' ? 'ERROR' : 'INFO',
+      'COMMAND',
+      formatCommandLog(snapshot),
+      snapshot
+    ).catch((error) => {
+      console.error('Failed to record command diagnostics:', error);
+      window.showAppNotification?.('Command diagnostics', error.message, 'error');
+    });
   }
 
   async sendCommand(cty, scty, act, data = []) {
@@ -711,13 +741,14 @@ export class BleSutoManager {
     return null;
   }
 
-  async _executeWriteAndRead(packet, timeoutMs = 3000) {
+  async _executeWriteAndRead(packet, timeoutMs = 3000, command) {
     if (!this.isConnected()) throw new Error('BLE device not connected');
 
     const hex = Array.from(packet).map(b => b.toString(16).padStart(2, '0')).join(' ');
     TauriSutoAPI.logClientEvent('DEBUG', 'BLE_TX', `>> Writing ${packet.length} bytes over BLE: ${hex}`);
 
     this.rxBuffer = [];
+    if (command) command.rx = this.rxBuffer;
     const uint8 = new Uint8Array(packet);
 
     // BLE MTU chunking (20-byte safe chunks)
@@ -725,18 +756,23 @@ export class BleSutoManager {
     for (let i = 0; i < uint8.length; i += CHUNK_SIZE) {
       if (!this.isConnected()) throw new Error('BLE disconnected during transmission');
       const slice = uint8.slice(i, i + CHUNK_SIZE);
+      if (command) command.send_state = 'UNCONFIRMED';
       if (this.rxChar.properties.write) {
         await this.rxChar.writeValueWithResponse(slice);
       } else if (this.rxChar.properties.writeWithoutResponse) {
         await this.rxChar.writeValueWithoutResponse(slice);
       } else if (typeof this.rxChar.writeValue === 'function') {
         await this.rxChar.writeValue(slice);
+      } else {
+        if (command && i === 0) command.send_state = 'NOT_SENT';
+        throw new Error('BLE characteristic does not support writing');
       }
 
       if (i + CHUNK_SIZE < uint8.length) {
         await new Promise(r => setTimeout(r, 15));
       }
     }
+    if (command) command.send_state = 'SENT';
 
     return new Promise((resolve, reject) => {
       let timeoutTimer = null;
@@ -817,6 +853,9 @@ export class BleSutoManager {
         cleanup();
         if (this.rxBuffer.length > 0) {
           const buf = [...this.rxBuffer];
+          if (command && !this._isResponseComplete(buf)) {
+            command.error = `Response timeout after ${timeoutMs}ms (partial response)`;
+          }
           resolve(buf);
         } else {
           const msg = `BLE Communication timeout: no response within ${timeoutMs}ms`;
@@ -857,50 +896,9 @@ export class BleSutoManager {
   _describeCommand(packet) {
     const payload = Array.from(packet).slice(2, -2);
     const key = payload.slice(0, 3).map(b => b.toString(16).padStart(2, '0')).join(' ');
-    const names = {
-      '01 ff 03': 'GET_SERIAL_NUMBER',
-      '01 ff 23': 'GET_MAX_CHANNELS',
-      '04 01 01': 'GET_ONLINE_VALUES',
-      '04 02 02': 'GET_CHANNEL_CONFIGURATION',
-      '04 02 0b': 'GET_TRANSFORMED_CHANNEL_CONFIGURATION',
-      '03 01 01': 'GET_LOG_ENABLE',
-      '03 01 02': 'GET_LOG_RECORDED_COUNT',
-      '03 01 03': 'GET_LOG_START_END_TIME',
-      '03 01 04': 'GET_LOG_CONTINUALLY_START_LINE',
-      '03 01 05': 'GET_LOG_CONTINUALLY',
-      '03 01 08': 'GET_LOG_TIME_POSITION',
-      '03 01 09': 'SET_LOG_TIMESTAMP_COMPENSATION',
-      '0f 00 00': 'GET_S46X_METER_TYPE',
-      '0f 00 08': 'GET_S46X_FLOW_UNIT',
-      '0f 00 0b': 'GET_S46X_CONSUMPTION_UNIT',
-      '0f 01 1f': 'GET_S46X_VELOCITY_UNIT',
-      '0f 01 1a': 'GET_S46X_ENERGY_FLOW_UNIT',
-      '0f 01 1d': 'GET_S46X_ENERGY_UNIT',
-      '0f 01 23': 'GET_S46X_TEMPERATURE_UNIT',
-      '0f 03 0b': 'GET_S461_ENERGY_ADD_CONSUMPTION',
-      '09 03 09': 'GET_FLOW_UNIT',
-      '09 03 0b': 'GET_PRESSURE_UNIT',
-      '09 03 11': 'GET_SUPPORT_BIDIRECTIONAL',
-      '09 03 12': 'GET_REF_PRESSURE',
-      '09 03 14': 'GET_REF_TEMPERATURE',
-      '09 03 28': 'GET_NUM_OF_CALI_POINTS',
-      '09 03 29': 'SET_NUM_OF_CALI_POINTS',
-      '09 03 2a': 'GET_VOLTAGE_DIVISION',
-      '09 03 2b': 'SET_VOLTAGE_DIVISION',
-      '09 03 3e': 'GET_CALI_POINTS',
-      '09 03 3f': 'SET_CALI_POINTS',
-      '09 03 64': 'SET_CALI_COEFF',
-      '09 03 65': 'GET_VELOCITY_UNIT',
-      '09 03 67': 'GET_CONSUMPTION_UNIT',
-      '09 03 69': 'GET_TEMPERATURE_UNIT',
-      '09 03 78': 'GET_DIRECTION_INPUT',
-      '09 03 90': 'GET_USER_CALI_EN',
-      '09 03 91': 'SET_USER_CALI_EN',
-      '09 03 92': 'GET_VELO2FLOW_COEFF',
-    };
     const name = payload.length === 1 && payload[0] === 0x41
       ? 'DEVICE_INFORMATION'
-      : (names[key] || 'UNKNOWN_COMMAND');
+      : (commandNames[key] || 'UNKNOWN_COMMAND');
     const format = bytes => `[${Array.from(bytes, b => `0x${b.toString(16).padStart(2, '0')}`).join(', ')}]`;
     return `command ${name}, bytes ${format(payload)}, frame ${format(packet)}`;
   }

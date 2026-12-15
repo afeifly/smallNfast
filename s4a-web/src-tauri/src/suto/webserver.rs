@@ -914,7 +914,10 @@ fn dispatch_rpc_command(app: &tauri::AppHandle, cmd: &str, args: &Value) -> Resu
             let level = get_str("level", "level").unwrap_or_else(|| "INFO".to_string());
             let tag = get_str("tag", "tag").unwrap_or_else(|| "LAN".to_string());
             let message = get_str("message", "message").unwrap_or_default();
-            super::suto_log_client_event(level, tag, message)?;
+            let command = args.get("command").filter(|value| !value.is_null())
+                .map(|value| serde_json::from_value(value.clone()).map_err(|e| e.to_string()))
+                .transpose()?;
+            super::suto_log_client_event(level, tag, message, command)?;
             Ok(json!(null))
         }
         "suto_get_recent_files" => {

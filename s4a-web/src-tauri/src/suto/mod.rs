@@ -2770,8 +2770,17 @@ pub fn suto_get_log_file_path() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn suto_log_client_event(level: String, tag: String, message: String) -> Result<(), String> {
-    logger::log_event(&level, &tag, &message, None);
+pub fn suto_log_client_event(
+    level: String,
+    tag: String,
+    message: String,
+    command: Option<logger::CommandLog>,
+) -> Result<(), String> {
+    if let Some(command) = command {
+        logger::log_command_event(&command);
+    } else {
+        logger::log_event(&level, &tag, &message, None);
+    }
     Ok(())
 }
 

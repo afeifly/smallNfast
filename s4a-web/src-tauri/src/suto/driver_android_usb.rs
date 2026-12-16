@@ -33,12 +33,14 @@ pub fn init_usb_helper(env: &mut jni::Env) {
 
 pub struct AndroidUsbTransport {
     is_open: AtomicBool,
+    last_path: Option<String>,
 }
 
 impl AndroidUsbTransport {
     pub fn new() -> Self {
         Self {
             is_open: AtomicBool::new(false),
+            last_path: None,
         }
     }
 
@@ -118,6 +120,9 @@ impl AndroidUsbTransport {
         }
 
         self.is_open.store(true, Ordering::SeqCst);
+        if path.is_some() {
+            self.last_path = path.map(|s| s.to_string());
+        }
         log_event("INFO", "USB_OPEN", "SUTO USB OTG connection opened successfully", None);
         Ok(())
     }
@@ -198,5 +203,20 @@ impl SutoTransport for AndroidUsbTransport {
             });
         }
         Ok(())
+    }
+
+    fn supports_reconnect(&self) -> bool {
+        true
+    }
+
+    fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+        let _ = self.close();
+        let saved = self.last_path.clone();
+        if let Some(ref p) = saved {
+            if self.open(Some(p.as_str())).is_ok() {
+                return Ok(());
+            }
+        }
+        self.open(None)
     }
 }

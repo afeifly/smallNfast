@@ -68,8 +68,11 @@ async function invoke(cmd, args = {}) {
 // Rolling measurement buffer for chart display (keeps last 3600 points)
 const historyBuffer = new Map();
 const MAX_HISTORY = 3600;
+const MAX_POLL_ERROR_LOGS = 10;
+const TIMEOUT_SENTINEL = -9999;
 let activeTransport = null; // 'USB' | 'TCP' | 'BLE' | 'API' | 'MODBUS_TCP' | null
 const activeModbusDevices = new Map();
+const modbusPollErrors = new Map(); // devKey -> consecutive error count
 let activeMeasurementPromise = null;
 let lastMeasurementResult = null;
 let lastMeasurementTime = 0;
@@ -421,9 +424,11 @@ export const TauriSutoAPI = {
   disconnectModbus(devKeyOrFilter = null) {
     if (!devKeyOrFilter) {
       activeModbusDevices.clear();
+      modbusPollErrors.clear();
       historyBuffer.clear();
     } else if (typeof devKeyOrFilter === 'string' && activeModbusDevices.has(devKeyOrFilter)) {
       activeModbusDevices.delete(devKeyOrFilter);
+      modbusPollErrors.delete(devKeyOrFilter);
     } else {
       const target = typeof devKeyOrFilter === 'object' ? devKeyOrFilter : { id: devKeyOrFilter };
       const config = target.connectionConfig || target;
@@ -441,6 +446,7 @@ export const TauriSutoAPI = {
         const matchesEndpoint = Boolean(tHost && d.host === tHost && d.port === tPort && (tSlave === null || d.slaveId === tSlave));
         if (matchesId || matchesSerial || matchesEndpoint) {
           activeModbusDevices.delete(k);
+          modbusPollErrors.delete(k);
         }
       }
     }
@@ -1488,7 +1494,8 @@ export const TauriSutoAPI = {
           historyBuffer.set(histKey, history);
         }
 
-        if (val.value !== null && val.value !== undefined) {
+        const isValidSample = val.value !== null && val.value !== undefined && val.value !== TIMEOUT_SENTINEL && val.value !== -8888 && val.status !== 'timeout';
+        if (isValidSample) {
           history.push([now, val.value]);
           if (history.length > MAX_HISTORY) {
             history.shift();
@@ -1562,6 +1569,12 @@ export const TauriSutoAPI = {
                 const decodedList = parseCsOnlineMeasurementValues(respBytes, chList.length);
                 if (decodedList.length > 0) {
                   sutoBatchSuccess = true;
+                  const modbusErrKey = modbusDev.deviceId || modbusDev.id || `${modbusDev.host}:${modbusDev.port}`;
+                  const prevModbusErrs = modbusPollErrors.get(modbusErrKey) || 0;
+                  if (prevModbusErrs > 0) {
+                    modbusPollErrors.set(modbusErrKey, 0);
+                    this.logClientEvent('INFO', 'MODBUS_VAL', `Modbus connection restored for ${modbusDev.name || modbusErrKey} after ${prevModbusErrs} failed poll(s).`);
+                  }
                   decodedList.forEach((mVal, idx) => {
                     const ch = chList[idx];
                     if (!ch) return;
@@ -1654,6 +1667,44 @@ export const TauriSutoAPI = {
           if (!sutoBatchSuccess) {
             const devSerial = String(modbusDev.serial || modbusDev.serial_number || '').toLowerCase();
             const devId = String(modbusDev.deviceId || modbusDev.id || '').toLowerCase();
+            const modbusErrKey = modbusDev.deviceId || modbusDev.id || `${modbusDev.host}:${modbusDev.port}`;
+            let devHadSuccess = false;
+            let devHadFailure = false;
+            let devFirstError = null;
+            let devHardOffline = false;
+
+            const pushModbusTimeout = (ch, chId) => {
+              const histKey = `${modbusDev.deviceId || modbusDev.id}_${chId}`;
+              const history = historyBuffer.get(histKey) || [];
+              const pts = history.map((item) => item[1]);
+              const min = pts.length ? Math.min(...pts) : 0;
+              const max = pts.length ? Math.max(...pts) : 100;
+              result.push({
+                channel_id: chId,
+                id: chId,
+                name: ch.name || ch.channel_name,
+                channel_name: ch.name || ch.channel_name,
+                unit: ch.unit || '',
+                resolution: ch.resolution ?? 2,
+                status: 'timeout',
+                current_value: TIMEOUT_SENTINEL,
+                value: TIMEOUT_SENTINEL,
+                rawValue: TIMEOUT_SENTINEL,
+                device: modbusDev.name || ch.device,
+                deviceId: modbusDev.deviceId || modbusDev.id,
+                serial: modbusDev.serial || modbusDev.serial_number,
+                serial_number: modbusDev.serial || modbusDev.serial_number,
+                slaveId: modbusDev.slaveId,
+                port: modbusDev.port,
+                host: modbusDev.host,
+                measurementData: [history.map((h) => h[1])],
+                realStartTime: history.length ? [history[0][0]] : [now],
+                pointInterval: [1000],
+                min,
+                max,
+              });
+            };
+
             for (const ch of chList) {
               const chId = ch.channel_id ?? ch.id;
 
@@ -1678,6 +1729,11 @@ export const TauriSutoAPI = {
                 if (!matchedDemandCh) continue;
               }
 
+              if (devHardOffline) {
+                pushModbusTimeout(ch, chId);
+                continue;
+              }
+
               // Merge channel scaling from demanded/location configuration if available
               const effectiveCh = (matchedDemandCh && typeof matchedDemandCh === 'object')
                 ? {
@@ -1699,6 +1755,17 @@ export const TauriSutoAPI = {
 
               try {
                 const res = await this.readModbusChannel(effectiveCh, modbusDev);
+                if (!res || res.success === false) {
+                  devHadFailure = true;
+                  if (!devFirstError) devFirstError = res?.error || 'Modbus read timeout';
+                  const errLower = String(res?.error || '').toLowerCase();
+                  if (errLower.includes('connect') || errLower.includes('timeout') || errLower.includes('unreachable') || errLower.includes('reset') || errLower.includes('closed') || errLower.includes('refused')) {
+                    devHardOffline = true;
+                  }
+                  pushModbusTimeout(ch, chId);
+                  continue;
+                }
+                devHadSuccess = true;
                 const val = res.value;
                 const histKey = `${modbusDev.deviceId || modbusDev.id}_${chId}`;
                 let history = historyBuffer.get(histKey);
@@ -1706,7 +1773,7 @@ export const TauriSutoAPI = {
                   history = [];
                   historyBuffer.set(histKey, history);
                 }
-                if (val !== null && val !== undefined) {
+                if (val !== null && val !== undefined && val !== TIMEOUT_SENTINEL && val !== -8888) {
                   history.push([now, val]);
                   if (history.length > MAX_HISTORY) {
                     history.shift();
@@ -1727,7 +1794,6 @@ export const TauriSutoAPI = {
                   current_value: val,
                   value: val,
                   rawValue: res.rawValue,
-                  value: val,
                   device: modbusDev.name || ch.device,
                   deviceId: modbusDev.deviceId || modbusDev.id,
                   serial: modbusDev.serial || modbusDev.serial_number,
@@ -1742,7 +1808,27 @@ export const TauriSutoAPI = {
                   max
                 });
               } catch (err) {
-                console.warn(`[TauriSutoAPI] Polling error for Modbus channel ${chId}:`, err);
+                devHadFailure = true;
+                if (!devFirstError) devFirstError = err?.message || String(err);
+                devHardOffline = true;
+                pushModbusTimeout(ch, chId);
+              }
+            }
+
+            if (devHadSuccess && !devHadFailure) {
+              const prevErrs = modbusPollErrors.get(modbusErrKey) || 0;
+              if (prevErrs > 0) {
+                modbusPollErrors.set(modbusErrKey, 0);
+                this.logClientEvent('INFO', 'MODBUS_VAL', `Modbus connection restored for ${modbusDev.name || modbusErrKey} after ${prevErrs} failed poll(s).`);
+              }
+            } else if (devHadFailure) {
+              const nextErrs = (modbusPollErrors.get(modbusErrKey) || 0) + 1;
+              modbusPollErrors.set(modbusErrKey, nextErrs);
+              if (nextErrs <= MAX_POLL_ERROR_LOGS) {
+                this.logClientEvent('WARN', 'MODBUS_VAL', `Modbus poll failed (${nextErrs}/${MAX_POLL_ERROR_LOGS}) for ${modbusDev.name || modbusErrKey}: ${devFirstError || 'Timeout'}`);
+                if (nextErrs === MAX_POLL_ERROR_LOGS) {
+                  this.logClientEvent('WARN', 'MODBUS_VAL', `Reached ${MAX_POLL_ERROR_LOGS} consecutive Modbus poll errors for ${modbusDev.name || modbusErrKey}; suppressing further repeated error logs until connection recovers.`);
+                }
               }
             }
           }

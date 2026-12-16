@@ -188,6 +188,53 @@ describe('ApiDeviceDriver', () => {
     expect(mData[0].measurementData[0]).toEqual([7.42, 7.42]);
   });
 
+  it('returns -9999 with timeout status on poll failure, caps logs at 10, and recovers automatically', async () => {
+    const mockChannelResp = {
+      code: 200,
+      status: true,
+      data: {
+        classchannel: [
+          { channelid: 0, description: 'Pressure', unit_ascii: 'bar', DValue: 7.42 },
+        ],
+      },
+    };
+
+    const fetchSpy = vi.spyOn(driver, 'fetchJson').mockResolvedValue(mockChannelResp);
+    const logSpy = vi.spyOn(driver, 'logClientEvent').mockResolvedValue(undefined);
+    driver.connected = true;
+    await driver.getChannels();
+    await driver.pollChannels();
+
+    // Disconnect network: 15 consecutive failures
+    fetchSpy.mockRejectedValue(new Error('Network timeout'));
+    for (let i = 0; i < 15; i += 1) {
+      await driver.pollChannels();
+    }
+
+    const timeoutData = await driver.getMeasurementData();
+    expect(timeoutData[0].current_value).toBe(-9999);
+    expect(timeoutData[0].status).toBe('timeout');
+
+    const warnLogs = logSpy.mock.calls.filter(([, tag, msg]) => tag === 'API_VAL' && msg.includes('WebAPI poll failed'));
+    expect(warnLogs.length).toBe(10);
+
+    // Network recovers
+    fetchSpy.mockResolvedValue({
+      code: 200,
+      status: true,
+      data: {
+        classchannel: [
+          { channelid: 0, description: 'Pressure', unit_ascii: 'bar', DValue: 8.15 },
+        ],
+      },
+    });
+    await driver.pollChannels();
+
+    const recoveredData = await driver.getMeasurementData();
+    expect(recoveredData[0].current_value).toBe(8.15);
+    expect(recoveredData[0].status).not.toBe('timeout');
+  });
+
   it('reads paged logger records and constructs valid CSV', async () => {
     const page1 = {
       code: 200,

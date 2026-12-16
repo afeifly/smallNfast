@@ -160,6 +160,8 @@ pub fn discover_ethernet_broadcast(
 
 pub struct TcpTransport {
     stream: Option<TcpStream>,
+    host: String,
+    port: u16,
     endpoint: String,
 }
 
@@ -167,18 +169,36 @@ impl TcpTransport {
     pub fn new() -> Self {
         Self {
             stream: None,
+            host: String::new(),
+            port: 0,
             endpoint: String::new(),
         }
     }
 
     pub fn connect(&mut self, host: &str, port: u16) -> Result<(), String> {
+        self.connect_internal(host, port, 3500, true)
+    }
+
+    fn connect_internal(
+        &mut self,
+        host: &str,
+        port: u16,
+        timeout_ms: u64,
+        log_comm: bool,
+    ) -> Result<(), String> {
         let addr_str = format!("{}:{}", host, port);
-        log_event(
-            "INFO",
-            "TCP_OPEN",
-            &format!("Connecting to SUTO Ethernet device at {}...", addr_str),
-            None,
-        );
+        self.host = host.to_string();
+        self.port = port;
+        self.endpoint = addr_str.clone();
+
+        if log_comm {
+            log_event(
+                "INFO",
+                "TCP_OPEN",
+                &format!("Connecting to SUTO Ethernet device at {}...", addr_str),
+                None,
+            );
+        }
 
         let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
@@ -187,14 +207,18 @@ impl TcpTransport {
 
         if addrs.is_empty() {
             let msg = format!("Unable to resolve host address: {}", addr_str);
-            log_event("ERROR", "TCP_OPEN", &msg, None);
+            if log_comm {
+                log_event("ERROR", "TCP_OPEN", &msg, None);
+            }
             return Err(msg);
         }
 
-        let stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(3500))
+        let stream = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(timeout_ms))
             .map_err(|e| {
                 let msg = format!("Failed to connect to {}: {}", addr_str, e);
-                log_event("ERROR", "TCP_OPEN", &msg, None);
+                if log_comm {
+                    log_event("ERROR", "TCP_OPEN", &msg, None);
+                }
                 msg
             })?;
 
@@ -207,7 +231,6 @@ impl TcpTransport {
         let _ = stream.set_nodelay(true);
 
         self.stream = Some(stream);
-        self.endpoint = addr_str;
 
         log_event(
             "INFO",
@@ -218,11 +241,19 @@ impl TcpTransport {
         Ok(())
     }
 
+    fn drop_dead_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     pub fn try_clone(&self) -> Result<Self, String> {
         let stream = self.stream.as_ref().ok_or("Stream not open")?;
         let cloned_stream = stream.try_clone().map_err(|e| e.to_string())?;
         Ok(Self {
             stream: Some(cloned_stream),
+            host: self.host.clone(),
+            port: self.port,
             endpoint: self.endpoint.clone(),
         })
     }
@@ -234,56 +265,92 @@ impl SutoTransport for TcpTransport {
     }
 
     fn write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize, String> {
-        let stream = self.stream.as_mut().ok_or("TCP stream not open")?;
-        stream
-            .set_write_timeout(Some(Duration::from_millis(timeout_ms as u64)))
-            .map_err(|e| e.to_string())?;
+        if self.stream.is_none() {
+            return Err("TCP stream not open".into());
+        }
 
-        log_event(
-            "DEBUG",
-            "TCP_TX",
-            &format!("Writing {} bytes to TCP socket", data.len()),
-            Some(data),
-        );
+        let write_result: Result<usize, String> = {
+            let stream = self.stream.as_mut().unwrap();
+            if let Err(e) = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+                Err(format!("TCP write error: {}", e))
+            } else {
+                log_event(
+                    "DEBUG",
+                    "TCP_TX",
+                    &format!("Writing {} bytes to TCP socket", data.len()),
+                    Some(data),
+                );
+                match stream.write_all(data) {
+                    Ok(()) => match stream.flush() {
+                        Ok(()) => Ok(data.len()),
+                        Err(e) => Err(format!("TCP flush error: {}", e)),
+                    },
+                    Err(e) => Err(format!("TCP write error: {}", e)),
+                }
+            }
+        };
 
-        stream.write_all(data).map_err(|e| {
-            let msg = format!("TCP write error: {}", e);
-            log_event("ERROR", "TCP_TX", &msg, None);
-            msg
-        })?;
-        stream.flush().map_err(|e| format!("TCP flush error: {}", e))?;
-        Ok(data.len())
+        if let Err(ref msg) = write_result {
+            log_event("ERROR", "TCP_TX", msg, None);
+            self.drop_dead_stream();
+        }
+        write_result
     }
 
     fn read(&mut self, max_len: usize, timeout_ms: u32) -> Result<Vec<u8>, String> {
-        let stream = self.stream.as_mut().ok_or("TCP stream not open")?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(timeout_ms as u64)))
-            .map_err(|e| e.to_string())?;
+        if self.stream.is_none() {
+            return Err("TCP stream not open".into());
+        }
 
         let mut buf = vec![0u8; max_len.min(4096)];
-        match stream.read(&mut buf) {
-            Ok(0) => {
-                log_event("WARN", "TCP_RX", "TCP socket closed by peer", None);
-                Err("Connection closed by peer".into())
+        enum ReadOutcome {
+            Data(Vec<u8>),
+            Timeout,
+            Closed,
+            Error(String),
+        }
+
+        let outcome = {
+            let stream = self.stream.as_mut().unwrap();
+            if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms as u64))) {
+                ReadOutcome::Error(format!("TCP read error: {}", e))
+            } else {
+                match stream.read(&mut buf) {
+                    Ok(0) => ReadOutcome::Closed,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        ReadOutcome::Data(buf)
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        ReadOutcome::Timeout
+                    }
+                    Err(e) => ReadOutcome::Error(format!("TCP read error: {}", e)),
+                }
             }
-            Ok(n) => {
-                buf.truncate(n);
+        };
+
+        match outcome {
+            ReadOutcome::Data(data) => {
                 log_event(
                     "DEBUG",
                     "TCP_RX",
-                    &format!("Read {} bytes from TCP socket", n),
-                    Some(&buf),
+                    &format!("Read {} bytes from TCP socket", data.len()),
+                    Some(&data),
                 );
-                Ok(buf)
+                Ok(data)
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Expected timeout while polling
-                Ok(Vec::new())
+            ReadOutcome::Timeout => Ok(Vec::new()),
+            ReadOutcome::Closed => {
+                log_event("WARN", "TCP_RX", "TCP socket closed by peer", None);
+                self.drop_dead_stream();
+                Err("Connection closed by peer".into())
             }
-            Err(e) => {
-                let msg = format!("TCP read error: {}", e);
+            ReadOutcome::Error(msg) => {
                 log_event("ERROR", "TCP_RX", &msg, None);
+                self.drop_dead_stream();
                 Err(msg)
             }
         }
@@ -291,10 +358,22 @@ impl SutoTransport for TcpTransport {
 
     fn close(&mut self) -> Result<(), String> {
         log_event("INFO", "TCP_CLOSE", &format!("Closing TCP connection to {}", self.endpoint), None);
-        if let Some(stream) = self.stream.take() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
+        self.drop_dead_stream();
         log_event("INFO", "TCP_CLOSE", "TCP connection closed", None);
         Ok(())
+    }
+
+    fn supports_reconnect(&self) -> bool {
+        !self.host.is_empty() && self.port != 0
+    }
+
+    fn reconnect(&mut self, log_errors: bool) -> Result<(), String> {
+        if self.host.is_empty() || self.port == 0 {
+            return Err("TCP endpoint not configured".into());
+        }
+        self.drop_dead_stream();
+        let host = self.host.clone();
+        let port = self.port;
+        self.connect_internal(&host, port, 1500, log_errors)
     }
 }

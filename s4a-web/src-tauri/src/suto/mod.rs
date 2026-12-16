@@ -57,6 +57,78 @@ type NativeUsb = driver_macos::MacUsbTransport;
 #[cfg(all(not(target_os = "windows"), not(target_os = "android"), not(target_os = "macos")))]
 type NativeUsb = driver_stub::StubUsbTransport;
 
+const MAX_CONSECUTIVE_POLL_ERROR_LOGS: u32 = 10;
+const RECONNECT_MIN_INTERVAL_MS: u64 = 3000;
+const RECONNECT_MAX_INTERVAL_MS: u64 = 5000;
+const TIMEOUT_SENTINEL_VALUE: f64 = -9999.0;
+
+#[derive(Debug, Default)]
+pub struct PollHealthState {
+    pub consecutive_errors: u32,
+    pub last_reconnect_attempt: Option<std::time::Instant>,
+}
+
+impl PollHealthState {
+    fn should_log_error(&self) -> bool {
+        self.consecutive_errors < MAX_CONSECUTIVE_POLL_ERROR_LOGS
+    }
+
+    fn reconnect_backoff(&self) -> std::time::Duration {
+        let ms = if self.consecutive_errors < 3 {
+            RECONNECT_MIN_INTERVAL_MS
+        } else {
+            RECONNECT_MAX_INTERVAL_MS
+        };
+        std::time::Duration::from_millis(ms)
+    }
+
+    fn can_attempt_reconnect(&self) -> bool {
+        match self.last_reconnect_attempt {
+            None => true,
+            Some(ts) => ts.elapsed() >= self.reconnect_backoff(),
+        }
+    }
+
+    fn record_error(&mut self, detail: &str) {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        if self.consecutive_errors <= MAX_CONSECUTIVE_POLL_ERROR_LOGS {
+            log_event(
+                "WARN",
+                "SUTO_VAL",
+                &format!(
+                    "Poll failed ({}/{}): {}",
+                    self.consecutive_errors, MAX_CONSECUTIVE_POLL_ERROR_LOGS, detail
+                ),
+                None,
+            );
+            if self.consecutive_errors == MAX_CONSECUTIVE_POLL_ERROR_LOGS {
+                log_event(
+                    "WARN",
+                    "SUTO_VAL",
+                    "Reached 10 consecutive poll errors; suppressing further repeated poll error logs until connection recovers.",
+                    None,
+                );
+            }
+        }
+    }
+
+    fn record_success(&mut self) {
+        if self.consecutive_errors > 0 {
+            log_event(
+                "INFO",
+                "SUTO_VAL",
+                &format!(
+                    "Connection restored after {} failed poll(s); live measurements resumed.",
+                    self.consecutive_errors
+                ),
+                None,
+            );
+            self.consecutive_errors = 0;
+            self.last_reconnect_attempt = None;
+        }
+    }
+}
+
 pub struct TcpDeviceSession {
     pub endpoint: String,
     pub host: String,
@@ -66,6 +138,7 @@ pub struct TcpDeviceSession {
     pub channels: Vec<ChannelInfo>,
     pub serial_number: Option<String>,
     pub device_name: Option<String>,
+    pub poll_health: PollHealthState,
 }
 
 pub struct SutoState {
@@ -76,6 +149,7 @@ pub struct SutoState {
     pub system_info: Mutex<Option<SystemInfo>>,
     pub tcp_devices: Mutex<std::collections::HashMap<String, TcpDeviceSession>>,
     pub last_values_cache: Mutex<Option<(std::time::Instant, Vec<MeasurementValue>)>>,
+    pub single_poll_health: Mutex<PollHealthState>,
 }
 
 impl SutoState {
@@ -88,6 +162,7 @@ impl SutoState {
             system_info: Mutex::new(None),
             tcp_devices: Mutex::new(std::collections::HashMap::new()),
             last_values_cache: Mutex::new(None),
+            single_poll_health: Mutex::new(PollHealthState::default()),
         }
     }
 }
@@ -144,6 +219,9 @@ pub async fn suto_connect_usb(
 
         let mut sys_lock = state.system_info.lock().unwrap_or_else(|p| p.into_inner());
         *sys_lock = None;
+
+        let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
+        *health_lock = PollHealthState::default();
     }
 
     Ok(active_addr)
@@ -261,6 +339,7 @@ pub async fn suto_connect_tcp(
                 channels: chs.clone(),
                 serial_number: sn,
                 device_name: dev_name,
+                poll_health: PollHealthState::default(),
             },
         );
     }
@@ -355,6 +434,9 @@ pub async fn suto_connect_ble(
 
         let mut sys_lock = state.system_info.lock().unwrap_or_else(|p| p.into_inner());
         *sys_lock = None;
+
+        let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
+        *health_lock = PollHealthState::default();
     }
 
     Ok(active_addr)
@@ -378,6 +460,10 @@ pub async fn suto_disconnect(state: State<'_, SutoState>) -> Result<(), String> 
     *info_lock = None;
     let mut sys_lock = state.system_info.lock().unwrap_or_else(|p| p.into_inner());
     *sys_lock = None;
+    let mut cache_lock = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
+    *cache_lock = None;
+    let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
+    *health_lock = PollHealthState::default();
     log_event("INFO", "SUTO_IPC", "Device disconnected successfully", None);
     Ok(())
 }
@@ -609,14 +695,52 @@ pub async fn suto_get_channels(
     Ok(channels)
 }
 
+fn make_timeout_value(ch: &ChannelInfo) -> MeasurementValue {
+    MeasurementValue {
+        id: ch.id,
+        value: Some(TIMEOUT_SENTINEL_VALUE),
+        unit: ch.unit.clone(),
+        unit_index: ch.unit_index,
+        resolution: ch.resolution,
+        status: "timeout".to_string(),
+        device: None,
+        device_id: None,
+        serial_number: None,
+        port: None,
+    }
+}
+
+fn timeout_values_for_channels(channels: &[ChannelInfo]) -> Vec<MeasurementValue> {
+    channels.iter().map(make_timeout_value).collect()
+}
+
 fn poll_device_channels_values(
     transport: &mut Box<dyn SutoTransport>,
     addr: u8,
     channels: &[ChannelInfo],
+    health: &mut PollHealthState,
 ) -> Vec<MeasurementValue> {
+    let should_log = health.should_log_error();
+
+    // If transport was dropped on a previous hard error, attempt periodic auto-reconnect.
+    if !transport.is_open() {
+        if transport.supports_reconnect() && health.can_attempt_reconnect() {
+            health.last_reconnect_attempt = Some(std::time::Instant::now());
+            if let Err(e) = transport.reconnect(should_log) {
+                health.record_error(&format!("Reconnect failed: {}", e));
+                return timeout_values_for_channels(channels);
+            }
+        } else {
+            if !transport.supports_reconnect() {
+                health.record_error("Transport is not open");
+            }
+            return timeout_values_for_channels(channels);
+        }
+    }
+
     let mut detected_count = 0u8;
     if channels.is_empty() {
-        match transport.write_and_read(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500) {
+        match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500, should_log) {
             Ok(reply) => {
                 if let Ok(deframed) = deframe_multi_frame(&reply) {
                     if let Some(c) = deframed.first() {
@@ -627,13 +751,13 @@ fn poll_device_channels_values(
                 }
             }
             Err(e) if is_transport_write_error(&e) => {
-                log_event("WARN", "SUTO_VAL", &format!("Aborting value poll on write error: {}", e), None);
+                health.record_error(&format!("Aborting value poll on write error: {}", e));
                 return Vec::new();
             }
             Err(_) => {}
         }
         if detected_count == 0 {
-            match transport.write_and_read(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500) {
+            match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500, should_log) {
                 Ok(reply) => {
                     if let Ok(deframed) = deframe_multi_frame(&reply) {
                         if let Some(c) = deframed.first() {
@@ -644,7 +768,7 @@ fn poll_device_channels_values(
                     }
                 }
                 Err(e) if is_transport_write_error(&e) => {
-                    log_event("WARN", "SUTO_VAL", &format!("Aborting value poll on write error: {}", e), None);
+                    health.record_error(&format!("Aborting value poll on write error: {}", e));
                     return Vec::new();
                 }
                 Err(_) => {}
@@ -675,8 +799,11 @@ fn poll_device_channels_values(
 
     let mut vals = Vec::new();
     const MAX_BATCH: u8 = 16;
+    let mut had_error = false;
+    let mut first_error_detail: Option<String> = None;
+    let mut hard_aborted = false;
 
-    for (range_start, total_count) in ranges {
+    'range_loop: for (range_start, total_count) in ranges {
         let mut s = range_start;
         let mut remaining = total_count;
 
@@ -700,22 +827,41 @@ fn poll_device_channels_values(
             get_val_cmd.push(count);
 
             let pkt = pack_packet(addr, &get_val_cmd);
-            match transport.write_and_read(&pkt, 2500) {
+            match transport.write_and_read_with_logging(&pkt, 2500, should_log) {
                 Ok(reply) => {
                     if let Ok(deframed) = deframe_multi_frame(&reply) {
                         let mut chunk = parse_measurement_values(&deframed, &ordered);
                         vals.append(&mut chunk);
+                    } else {
+                        had_error = true;
+                        if first_error_detail.is_none() {
+                            first_error_detail = Some(format!(
+                                "Failed to deframe reply for channel range {}..={}",
+                                s,
+                                s + count - 1
+                            ));
+                        }
+                        for ch in channels.iter().filter(|c| c.id >= s && c.id < s + count) {
+                            vals.push(make_timeout_value(ch));
+                        }
                     }
                 }
                 Err(e) => {
-                    log_event(
-                        "WARN",
-                        "SUTO_VAL",
-                        &format!("Poll failed for channel range {}..={}: {}", s, s + count - 1, e),
-                        None,
-                    );
+                    had_error = true;
+                    if first_error_detail.is_none() {
+                        first_error_detail = Some(format!(
+                            "channel range {}..={}: {}",
+                            s,
+                            s + count - 1,
+                            e
+                        ));
+                    }
+                    for ch in channels.iter().filter(|c| c.id >= s && c.id < s + count) {
+                        vals.push(make_timeout_value(ch));
+                    }
                     if is_transport_write_error(&e) {
-                        return vals;
+                        hard_aborted = true;
+                        break 'range_loop;
                     }
                     transport.drain_rx();
                 }
@@ -728,7 +874,29 @@ fn poll_device_channels_values(
 
     if !channels.is_empty() {
         vals.retain(|v| channels.iter().any(|c| c.id == v.id));
+        // Ensure every configured channel has a -9999.0 timeout entry if aborted or missing on error
+        if had_error || hard_aborted {
+            for ch in channels {
+                if !vals.iter().any(|v| v.id == ch.id) {
+                    vals.push(make_timeout_value(ch));
+                }
+            }
+            vals.sort_by_key(|v| v.id);
+        }
     }
+
+    if had_error {
+        let detail = first_error_detail.unwrap_or_else(|| "Communication timeout".to_string());
+        health.record_error(&detail);
+        // After 2 consecutive silent read timeouts on a reconnectable transport (e.g. half-open TCP
+        // after cable pull), drop the stale socket so the next poll cycle reconnects cleanly.
+        if health.consecutive_errors >= 2 && transport.is_open() && transport.supports_reconnect() {
+            let _ = transport.close();
+        }
+    } else if !vals.is_empty() {
+        health.record_success();
+    }
+
     vals
 }
 
@@ -753,7 +921,12 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
         let mut all_values = Vec::new();
         let mut tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
         for (_endpoint, dev) in tcp_map.iter_mut() {
-            let mut dev_vals = poll_device_channels_values(&mut dev.transport, dev.dev_addr, &dev.channels);
+            let mut dev_vals = poll_device_channels_values(
+                &mut dev.transport,
+                dev.dev_addr,
+                &dev.channels,
+                &mut dev.poll_health,
+            );
             let dev_id_str = dev.serial_number.as_ref()
                 .map(|sn| format!("dev_tcp_sn_{}", sn))
                 .unwrap_or_else(|| format!("dev_tcp_{}_{}", dev.host.replace('.', "_"), dev.port));
@@ -765,9 +938,13 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
             }
             all_values.append(&mut dev_vals);
         }
-        if !all_values.is_empty() {
+        let has_live_value = all_values.iter().any(|v| v.status != "timeout");
+        if !all_values.is_empty() && has_live_value {
             let mut cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
             *cache = Some((std::time::Instant::now(), all_values.clone()));
+        } else {
+            let mut cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
+            *cache = None;
         }
         return Ok(all_values);
     }
@@ -783,7 +960,10 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
 
     let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
     let transport = t_lock.as_mut().ok_or("Device not connected")?;
-    let mut all_values = poll_device_channels_values(transport, addr, &channels);
+    let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
+    let mut all_values = poll_device_channels_values(transport, addr, &channels, &mut health_lock);
+    let log_debug = health_lock.should_log_error();
+    drop(health_lock);
 
     let dev_info = { state.device_info.lock().unwrap_or_else(|p| p.into_inner()).clone() };
     let sys_info = { state.system_info.lock().unwrap_or_else(|p| p.into_inner()).clone() };
@@ -801,19 +981,25 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
         }
     }
 
-    log_event(
-        "DEBUG",
-        "SUTO_VAL",
-        &format!(
-            "Poll returned {} values: {:?}",
-            all_values.len(),
-            all_values.iter().map(|v| (v.id, v.value)).collect::<Vec<_>>()
-        ),
-        None,
-    );
-    if !all_values.is_empty() {
+    if log_debug {
+        log_event(
+            "DEBUG",
+            "SUTO_VAL",
+            &format!(
+                "Poll returned {} values: {:?}",
+                all_values.len(),
+                all_values.iter().map(|v| (v.id, v.value)).collect::<Vec<_>>()
+            ),
+            None,
+        );
+    }
+    let has_live_value = all_values.iter().any(|v| v.status != "timeout");
+    if !all_values.is_empty() && has_live_value {
         let mut cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
         *cache = Some((std::time::Instant::now(), all_values.clone()));
+    } else {
+        let mut cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = None;
     }
     Ok(all_values)
 }
@@ -3034,5 +3220,137 @@ pub async fn suto_generate_600_report(
         file_date: rep_date,
         pdf_bytes,
     })
+}
+
+#[cfg(test)]
+mod poll_recovery_tests {
+    use super::*;
+    use crate::suto::logger::{clear_logs, get_logs};
+
+    struct FlakyReconnectTransport {
+        open: bool,
+        fail_writes: bool,
+        reconnect_should_succeed: bool,
+        reconnect_calls: usize,
+        reply_value: f32,
+    }
+
+    impl SutoTransport for FlakyReconnectTransport {
+        fn is_open(&self) -> bool {
+            self.open
+        }
+
+        fn supports_reconnect(&self) -> bool {
+            true
+        }
+
+        fn write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize, String> {
+            if !self.open {
+                return Err("TCP stream not open".into());
+            }
+            if self.fail_writes {
+                self.open = false;
+                return Err("TCP write error: Invalid argument (os error 22)".into());
+            }
+            Ok(data.len())
+        }
+
+        fn read(&mut self, _max_len: usize, _timeout_ms: u32) -> Result<Vec<u8>, String> {
+            if !self.open {
+                return Err("TCP stream not open".into());
+            }
+            // Build a 1-channel valid 7-byte measurement response:
+            // [f32 LE (4 bytes), resolution (1 byte), unit_index (1 byte), status (1 byte)]
+            let mut payload = vec![0x3E]; // OK status byte
+            payload.extend_from_slice(&self.reply_value.to_le_bytes());
+            payload.push(2); // resolution
+            payload.push(0); // unit_index
+            payload.push(0); // status = normal
+            Ok(pack_packet(1, &payload))
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.open = false;
+            Ok(())
+        }
+
+        fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+            self.reconnect_calls += 1;
+            if self.reconnect_should_succeed {
+                self.open = true;
+                self.fail_writes = false;
+                Ok(())
+            } else {
+                Err("Failed to connect to 192.168.1.100:502: Network is unreachable".into())
+            }
+        }
+    }
+
+    #[test]
+    fn test_poll_returns_minus_9999_caps_logs_at_10_and_recovers() {
+        clear_logs();
+        let channels = vec![ChannelInfo {
+            id: 1,
+            unit: "m³/h".to_string(),
+            resolution: 2,
+            ..Default::default()
+        }];
+
+        let mut transport: Box<dyn SutoTransport> = Box::new(FlakyReconnectTransport {
+            open: true,
+            fail_writes: true,
+            reconnect_should_succeed: false,
+            reconnect_calls: 0,
+            reply_value: 42.5,
+        });
+        let mut health = PollHealthState::default();
+
+        // Simulate 15 consecutive failed polls (clearing backoff so each poll records an error)
+        for _ in 0..15 {
+            health.last_reconnect_attempt = None;
+            let vals = poll_device_channels_values(&mut transport, 1, &channels, &mut health);
+            assert_eq!(vals.len(), 1);
+            assert_eq!(vals[0].id, 1);
+            assert_eq!(vals[0].value, Some(-9999.0));
+            assert_eq!(vals[0].status, "timeout");
+        }
+
+        assert_eq!(health.consecutive_errors, 15);
+        let logs = get_logs(0);
+        let warn_poll_logs: Vec<_> = logs
+            .iter()
+            .filter(|l| l.tag == "SUTO_VAL" && l.message.starts_with("Poll failed ("))
+            .collect();
+        // Strictly capped at 10 error logs!
+        assert_eq!(warn_poll_logs.len(), 10);
+        // Suppression summary emitted once on the 10th error
+        let suppress_logs: Vec<_> = logs
+            .iter()
+            .filter(|l| l.tag == "SUTO_VAL" && l.message.contains("suppressing further repeated poll error logs"))
+            .collect();
+        assert_eq!(suppress_logs.len(), 1);
+
+        // Now simulate network coming back: swap in a transport that reconnects successfully
+        let mut recovered_transport: Box<dyn SutoTransport> = Box::new(FlakyReconnectTransport {
+            open: false,
+            fail_writes: false,
+            reconnect_should_succeed: true,
+            reconnect_calls: 0,
+            reply_value: 42.5,
+        });
+        health.last_reconnect_attempt = None;
+
+        let recovered_vals = poll_device_channels_values(&mut recovered_transport, 1, &channels, &mut health);
+        assert_eq!(recovered_vals.len(), 1);
+        assert_eq!(recovered_vals[0].id, 1);
+        assert_eq!(recovered_vals[0].status, "normal");
+        assert!((recovered_vals[0].value.unwrap() - 42.5).abs() < 1e-3);
+        assert_eq!(health.consecutive_errors, 0);
+
+        let logs_after = get_logs(0);
+        assert!(logs_after
+            .iter()
+            .any(|l| l.tag == "SUTO_VAL" && l.message.contains("Connection restored after 15 failed poll(s)")));
+    }
 }
 

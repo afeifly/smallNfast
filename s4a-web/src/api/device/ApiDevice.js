@@ -154,6 +154,8 @@ export class ApiDeviceDriver {
   async disconnect() {
     this.stopOnlinePolling();
     this.connected = false;
+    this.consecutivePollErrors = 0;
+    this.pollTimedOut = false;
     this.clearHistory();
     await this.logClientEvent('INFO', 'API_DEVICE', 'Disconnected from S332 WebAPI');
     return true;
@@ -189,10 +191,18 @@ export class ApiDeviceDriver {
    */
   async pollChannels() {
     if (!this.connected) return;
+    const MAX_POLL_ERROR_LOGS = 10;
     try {
       const json = await this.fetchJson('/channel/list', {}, 2500);
       const rawChannels = json?.data?.classchannel || [];
       const now = Date.now();
+
+      if (this.consecutivePollErrors > 0) {
+        const prev = this.consecutivePollErrors;
+        this.consecutivePollErrors = 0;
+        this.pollTimedOut = false;
+        this.logClientEvent('INFO', 'API_VAL', `WebAPI connection restored after ${prev} failed poll(s); live measurements resumed.`).catch(() => {});
+      }
 
       rawChannels.forEach((ch, idx) => {
         const chId = ch.channelid !== undefined ? ch.channelid : idx;
@@ -211,7 +221,15 @@ export class ApiDeviceDriver {
         }
       });
     } catch (err) {
-      // transient network poll failure
+      this.consecutivePollErrors = (this.consecutivePollErrors || 0) + 1;
+      this.pollTimedOut = true;
+      this.lastMeasurementResult = null;
+      if (this.consecutivePollErrors <= MAX_POLL_ERROR_LOGS) {
+        this.logClientEvent('WARN', 'API_VAL', `WebAPI poll failed (${this.consecutivePollErrors}/${MAX_POLL_ERROR_LOGS}): ${err?.message || err}`).catch(() => {});
+        if (this.consecutivePollErrors === MAX_POLL_ERROR_LOGS) {
+          this.logClientEvent('WARN', 'API_VAL', `Reached ${MAX_POLL_ERROR_LOGS} consecutive WebAPI poll errors; suppressing further repeated error logs until connection recovers.`).catch(() => {});
+        }
+      }
     }
   }
 
@@ -390,19 +408,21 @@ export class ApiDeviceDriver {
     }
 
     const channels = this.cachedChannels || [];
+    const isTimedOut = Boolean(this.pollTimedOut);
     const result = channels.map((ch) => {
       const history = this.historyBuffer.get(ch.channel_id) || [];
       const pts = history.map((h) => h[1]);
       const min = pts.length ? Math.min(...pts) : 0;
       const max = pts.length ? Math.max(...pts) : 100;
-      const currentVal = pts.length ? pts[pts.length - 1] : 0;
+      const currentVal = isTimedOut ? -9999 : (pts.length ? pts[pts.length - 1] : 0);
 
       return {
         channel_id: ch.channel_id,
         unit: ch.unit,
         resolution: ch.resolution,
-        status: ch.raw?.Status || 0,
+        status: isTimedOut ? 'timeout' : (ch.raw?.Status || 0),
         current_value: currentVal,
+        value: currentVal,
         measurementData: [pts],
         realStartTime: history.length ? [history[0][0]] : [now],
         pointInterval: [1000],
@@ -411,8 +431,10 @@ export class ApiDeviceDriver {
       };
     });
 
-    this.lastMeasurementResult = result;
-    this.lastMeasurementTime = Date.now();
+    if (!isTimedOut) {
+      this.lastMeasurementResult = result;
+      this.lastMeasurementTime = Date.now();
+    }
 
     if (callback) callback(result);
     return result;

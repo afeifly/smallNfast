@@ -428,6 +428,7 @@ export default {
   "ONLINE_SENSOR_NUM": "传感器 {num}",
   "ONLINE_LIVE": "实时",
   "ONLINE_PAUSED": "已暂停",
+  "ONLINE_TIMEOUT": "连接超时",
   "ONLINE_LAST_UPDATED": "最后更新:",
   "ONLINE_PAUSE_POLLING": "暂停轮询",
   "ONLINE_RESUME_POLLING": "恢复轮询",

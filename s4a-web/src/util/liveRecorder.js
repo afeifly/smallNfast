@@ -427,9 +427,9 @@ function buildResult(s) {
     const cols = [fmtRowDate(new Date(row.t))];
     for (const ch of channels) {
       const v = row.values[ch.id];
-      // Invalid samples (gap markers, device nulls) export as the SUTO
-      // sentinel -9999.0 — downstream systems require a numeric cell.
-      cols.push(v === null || v === undefined ? '-9999.0' : formatChannelValue(v, ch.resolution));
+      // Invalid / timeout samples (gap markers, device nulls, -9999 sentinel)
+      // export as the SUTO sentinel -9999.0 — downstream systems require a numeric cell.
+      cols.push(v === null || v === undefined || v === -9999 ? '-9999.0' : formatChannelValue(v, ch.resolution));
     }
     lines.push(cols.join(','));
   }

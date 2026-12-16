@@ -156,6 +156,7 @@ pub struct BleTransport {
     rx_buffer: Arc<Mutex<Vec<u8>>>,
     condvar: Arc<Condvar>,
     is_open: Arc<Mutex<bool>>,
+    device_id: String,
     device_name: String,
     command_pacing: BleCommandPacing,
 }
@@ -398,6 +399,9 @@ impl BleTransport {
                 buf.extend_from_slice(&data.value);
                 cond_clone.notify_all();
             }
+            // Notification stream ended (peripheral disconnected or closed)
+            *is_open_rx.lock().unwrap() = false;
+            cond_clone.notify_all();
         });
 
         // Dedicated OS thread to process outgoing writes asynchronously without blocking Tokio runtime
@@ -449,6 +453,7 @@ impl BleTransport {
                         }
 
                         if let Some(err) = write_err {
+                            *is_open_tx.lock().unwrap() = false;
                             let _ = msg.reply.send(Err(err));
                         } else {
                             let _ = msg.reply.send(Ok(total_written));
@@ -471,6 +476,7 @@ impl BleTransport {
             rx_buffer,
             condvar,
             is_open,
+            device_id: device_id.to_string(),
             device_name,
             command_pacing: BleCommandPacing::default(),
         })
@@ -588,5 +594,30 @@ impl SutoTransport for BleTransport {
         *open_lock = false;
         self.condvar.notify_all();
         Ok(())
+    }
+
+    fn supports_reconnect(&self) -> bool {
+        !self.device_id.is_empty()
+    }
+
+    fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+        let _ = self.close();
+        if self.device_id.is_empty() {
+            return Err("BLE device ID not configured".into());
+        }
+        let target_id = self.device_id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::spawn(async move {
+            let res = BleTransport::connect(&target_id).await;
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(Duration::from_secs(9)) {
+            Ok(Ok(new_ble)) => {
+                *self = new_ble;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("BLE reconnect timed out".into()),
+        }
     }
 }

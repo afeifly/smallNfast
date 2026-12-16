@@ -23,6 +23,7 @@ pub struct MacUsbTransport {
     ep_out: u8,
     ep_in: u8,
     product_name: Option<String>,
+    last_path: Option<String>,
     is_open: bool,
 }
 
@@ -34,6 +35,7 @@ impl MacUsbTransport {
             ep_out: DEFAULT_BULK_OUT,
             ep_in: DEFAULT_BULK_IN,
             product_name: None,
+            last_path: None,
             is_open: false,
         }
     }
@@ -286,9 +288,19 @@ impl MacUsbTransport {
         self.ep_out = selected_ep_out;
         self.ep_in = selected_ep_in;
         self.product_name = product_name;
+        if path.is_some() {
+            self.last_path = path.map(|s| s.to_string());
+        }
         self.is_open = true;
 
         Ok(())
+    }
+
+    fn drop_dead_handle(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.release_interface(self.interface_num);
+        }
+        self.is_open = false;
     }
 }
 
@@ -302,28 +314,40 @@ impl SutoTransport for MacUsbTransport {
     }
 
     fn write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize, String> {
-        let handle = self.handle.as_mut().ok_or("USB handle not open")?;
         let timeout = Duration::from_millis(timeout_ms as u64);
+        let res = {
+            let handle = self.handle.as_mut().ok_or("USB handle not open")?;
+            handle.write_bulk(self.ep_out, data, timeout)
+        };
 
-        match handle.write_bulk(self.ep_out, data, timeout) {
+        match res {
             Ok(n) => Ok(n),
             Err(rusb::Error::Timeout) => Err(format!("macOS USB bulk write timeout ({}ms)", timeout_ms)),
-            Err(e) => Err(format!("macOS USB bulk write error: {:?}", e)),
+            Err(e) => {
+                self.drop_dead_handle();
+                Err(format!("macOS USB bulk write error: {:?}", e))
+            }
         }
     }
 
     fn read(&mut self, max_len: usize, timeout_ms: u32) -> Result<Vec<u8>, String> {
-        let handle = self.handle.as_mut().ok_or("USB handle not open")?;
         let timeout = Duration::from_millis(timeout_ms as u64);
         let mut buf = vec![0u8; max_len];
+        let res = {
+            let handle = self.handle.as_mut().ok_or("USB handle not open")?;
+            handle.read_bulk(self.ep_in, &mut buf, timeout)
+        };
 
-        match handle.read_bulk(self.ep_in, &mut buf, timeout) {
+        match res {
             Ok(n) => {
                 buf.truncate(n);
                 Ok(buf)
             }
             Err(rusb::Error::Timeout) => Ok(Vec::new()),
-            Err(e) => Err(format!("macOS USB bulk read error: {:?}", e)),
+            Err(e) => {
+                self.drop_dead_handle();
+                Err(format!("macOS USB bulk read error: {:?}", e))
+            }
         }
     }
 
@@ -334,5 +358,22 @@ impl SutoTransport for MacUsbTransport {
         }
         self.is_open = false;
         Ok(())
+    }
+
+    fn supports_reconnect(&self) -> bool {
+        true
+    }
+
+    fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+        self.drop_dead_handle();
+        let saved_path = self.last_path.clone();
+        if let Some(ref p) = saved_path {
+            if self.open(Some(p.as_str())).is_ok() {
+                return Ok(());
+            }
+        }
+        // Replugging a USB device on macOS often assigns a new Bus/Device address,
+        // so fall back to auto-discovering the SUTO VID device.
+        self.open(None)
     }
 }

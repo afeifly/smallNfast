@@ -60,6 +60,7 @@ pub struct WindowsUsbTransport {
     main_handle: HANDLE,
     pipe_out: HANDLE,
     pipe_in: HANDLE,
+    last_path: Option<String>,
 }
 
 unsafe impl Send for WindowsUsbTransport {}
@@ -71,6 +72,7 @@ impl WindowsUsbTransport {
             main_handle: INVALID_HANDLE_VALUE,
             pipe_out: INVALID_HANDLE_VALUE,
             pipe_in: INVALID_HANDLE_VALUE,
+            last_path: None,
         }
     }
 
@@ -227,6 +229,7 @@ impl WindowsUsbTransport {
         };
 
         log_event("INFO", "USB_OPEN", &format!("Target device path selected: {}", target_path), None);
+        self.last_path = Some(target_path.clone());
 
         let wide_path: Vec<u16> = target_path.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -621,7 +624,9 @@ impl SutoTransport for WindowsUsbTransport {
                 let err = GetLastError();
                 let msg = format!("WriteFile error: {}", err);
                 log_event("ERROR", "USB_TX", &msg, None);
-                Err(msg)
+                CloseHandle(ov.hEvent);
+                let _ = self.close();
+                return Err(msg);
             };
 
             CloseHandle(ov.hEvent);
@@ -691,7 +696,9 @@ impl SutoTransport for WindowsUsbTransport {
                 let err = GetLastError();
                 let msg = format!("ReadFile error: {}", err);
                 log_event("ERROR", "USB_RX", &msg, None);
-                Err(msg)
+                CloseHandle(ov.hEvent);
+                let _ = self.close();
+                return Err(msg);
             };
 
             CloseHandle(ov.hEvent);
@@ -720,5 +727,20 @@ impl SutoTransport for WindowsUsbTransport {
         }
         log_event("INFO", "USB_CLOSE", "Handles successfully closed", None);
         Ok(())
+    }
+
+    fn supports_reconnect(&self) -> bool {
+        true
+    }
+
+    fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+        let _ = self.close();
+        let saved_path = self.last_path.clone();
+        if let Some(ref p) = saved_path {
+            if self.open(Some(p.as_str())).is_ok() {
+                return Ok(());
+            }
+        }
+        self.open(None)
     }
 }

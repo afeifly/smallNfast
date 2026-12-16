@@ -428,6 +428,7 @@ export default {
   "ONLINE_SENSOR_NUM": "Sensor {num}",
   "ONLINE_LIVE": "LIVE",
   "ONLINE_PAUSED": "PAUSED",
+  "ONLINE_TIMEOUT": "TIMEOUT",
   "ONLINE_LAST_UPDATED": "Last Updated:",
   "ONLINE_PAUSE_POLLING": "Pause Polling",
   "ONLINE_RESUME_POLLING": "Resume Polling",

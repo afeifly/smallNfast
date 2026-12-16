@@ -107,6 +107,17 @@
   border: 1px solid #fef08a;
 }
 
+.status-badge-timeout {
+  background-color: #fef2f2;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+}
+
+.suto-live-dot.is-timeout {
+  background-color: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2);
+}
+
 .status-pulse-dot {
   width: 7px;
   height: 7px;

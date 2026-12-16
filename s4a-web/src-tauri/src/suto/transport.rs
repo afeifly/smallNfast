@@ -96,12 +96,34 @@ pub fn is_transport_write_error(err: &str) -> bool {
     let lower = err.to_lowercase();
     lower.contains("write timeout")
         || lower.contains("write pipe timeout")
+        || lower.contains("ble write confirmation timeout")
         || lower.contains("bulk write error")
+        || lower.contains("bulk read error")
         || lower.contains("writefile error")
+        || lower.contains("readfile error")
         || lower.contains("device not open")
         || lower.contains("handle not open")
         || lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("invalid argument")
+        || lower.contains("os error 22")
+        || lower.contains("not connected")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is down")
+        || lower.contains("host is unreachable")
+        || lower.contains("tcp write error")
+        || lower.contains("tcp flush error")
+        || lower.contains("tcp read error")
+        || lower.contains("tcp stream not open")
+        || lower.contains("ble transport closed")
+        || lower.contains("ble transport is not open")
+        || lower.contains("ble write failed")
+        || lower.contains("usb write failed")
+        || lower.contains("usb read failed")
         || lower.contains("no such device")
+        || lower.contains("nodevice")
         || lower.contains("disconnected")
 }
 
@@ -128,6 +150,17 @@ pub trait SutoTransport: Send + Sync {
     /// Close the transport handles
     fn close(&mut self) -> Result<(), String>;
 
+    /// Attempt to re-establish the underlying transport after a disconnect or hard error.
+    /// When `log_errors` is false, repeated reconnect failures are suppressed to avoid log spam.
+    fn reconnect(&mut self, _log_errors: bool) -> Result<(), String> {
+        Err("Reconnect not supported for this transport".into())
+    }
+
+    /// Whether this transport supports closing a stale handle and reconnecting automatically.
+    fn supports_reconnect(&self) -> bool {
+        false
+    }
+
     /// Best-effort drain of any stale/late bytes left in the transport RX buffer
     /// after a timeout so the next request/response pair stays synchronized.
     fn drain_rx(&mut self) {
@@ -152,6 +185,17 @@ pub trait SutoTransport: Send + Sync {
     /// early via a fixed iteration counter), applies an inter-chunk idle cutoff only
     /// after bytes have started arriving, and fails fast on hard read/write errors.
     fn write_and_read(&mut self, packet: &[u8], timeout_ms: u32) -> Result<Vec<u8>, String> {
+        self.write_and_read_with_logging(packet, timeout_ms, true)
+    }
+
+    /// Variant of `write_and_read` that allows callers (such as background polling
+    /// after repeated consecutive failures) to suppress per-attempt COMM/COMMAND logs.
+    fn write_and_read_with_logging(
+        &mut self,
+        packet: &[u8],
+        timeout_ms: u32,
+        log_comm: bool,
+    ) -> Result<Vec<u8>, String> {
         let closely_spaced = if let Some(pacing) = self.ble_command_pacing() {
             let remaining = pacing.remaining_delay(Instant::now());
             if !remaining.is_zero() {
@@ -162,9 +206,11 @@ pub trait SutoTransport: Send + Sync {
             false
         };
         let mut command = CommandLog::new(packet);
-        log_command_event(&command);
+        if log_comm {
+            log_command_event(&command);
+        }
         let mut outcome = CommandOutcome::Other;
-        let result = exchange(self, packet, timeout_ms, &mut outcome, &mut command);
+        let result = exchange(self, packet, timeout_ms, &mut outcome, &mut command, log_comm);
         let response_error = match &result {
             Ok(response) => validate_command_response(response).err(),
             Err(error) => Some(error.clone()),
@@ -180,7 +226,9 @@ pub trait SutoTransport: Send + Sync {
         if let Some(pacing) = self.ble_command_pacing() {
             pacing.finish(Instant::now(), closely_spaced, outcome);
         }
-        log_command_event(&command);
+        if log_comm || command.status == CommandStatus::Success {
+            log_command_event(&command);
+        }
         result
     }
 }
@@ -191,13 +239,16 @@ fn exchange<T: SutoTransport + ?Sized>(
     timeout_ms: u32,
     outcome: &mut CommandOutcome,
     command: &mut CommandLog,
+    log_comm: bool,
 ) -> Result<Vec<u8>, String> {
-    log_event(
-        "INFO",
-        "COMM_TX",
-        &format!(">> Sending packet ({} bytes)", packet.len()),
-        Some(packet),
-    );
+    if log_comm {
+        log_event(
+            "INFO",
+            "COMM_TX",
+            &format!(">> Sending packet ({} bytes)", packet.len()),
+            Some(packet),
+        );
+    }
 
     let write_timeout = timeout_ms.min(2500).max(1500);
     if transport.is_open() {
@@ -225,16 +276,18 @@ fn exchange<T: SutoTransport + ?Sized>(
 
         match transport.read(8192, remaining_ms) {
             Ok(chunk) if !chunk.is_empty() => {
-                log_event(
-                    "DEBUG",
-                    "COMM_RX",
-                    &format!(
-                        "Chunk received: {} bytes (total acc: {})",
-                        chunk.len(),
-                        acc.len() + chunk.len()
-                    ),
-                    Some(&chunk),
-                );
+                if log_comm {
+                    log_event(
+                        "DEBUG",
+                        "COMM_RX",
+                        &format!(
+                            "Chunk received: {} bytes (total acc: {})",
+                            chunk.len(),
+                            acc.len() + chunk.len()
+                        ),
+                        Some(&chunk),
+                    );
+                }
                 acc.extend_from_slice(&chunk);
                 last_rx = Some(Instant::now());
                 if is_response_complete(&acc) {
@@ -253,7 +306,9 @@ fn exchange<T: SutoTransport + ?Sized>(
             Err(e) => {
                 command.error = Some(e.clone());
                 if acc.is_empty() {
-                    log_event("WARN", "COMM_RX", &format!("Transport read error: {}", e), None);
+                    if log_comm {
+                        log_event("WARN", "COMM_RX", &format!("Transport read error: {}", e), None);
+                    }
                     return Err(e);
                 }
                 break;
@@ -268,22 +323,26 @@ fn exchange<T: SutoTransport + ?Sized>(
             "Communication timeout: no response from device within {}ms",
             timeout_ms
         );
-        log_event("WARN", "COMM_RX", &msg, None);
+        if log_comm {
+            log_event("WARN", "COMM_RX", &msg, None);
+        }
         Err(msg)
     } else {
         if !is_response_complete(acc) && start.elapsed() >= timeout {
             command.error = Some(format!("Response timeout after {}ms (partial response)", timeout_ms));
         }
-        log_event(
-            "INFO",
-            "COMM_RX",
-            &format!(
-                "<< Complete response received ({} bytes in {}ms)",
-                acc.len(),
-                elapsed
-            ),
-            Some(&acc),
-        );
+        if log_comm {
+            log_event(
+                "INFO",
+                "COMM_RX",
+                &format!(
+                    "<< Complete response received ({} bytes in {}ms)",
+                    acc.len(),
+                    elapsed
+                ),
+                Some(&acc),
+            );
+        }
         Ok(std::mem::take(acc))
     }
 }
@@ -432,6 +491,9 @@ mod tests {
         assert!(is_transport_write_error("macOS USB bulk write timeout (2500ms)"));
         assert!(is_transport_write_error("Write pipe timeout (2500ms)"));
         assert!(is_transport_write_error("Connection closed by peer"));
+        assert!(is_transport_write_error("Invalid argument (os error 22)"));
+        assert!(is_transport_write_error("TCP write error: Broken pipe (os error 32)"));
+        assert!(is_transport_write_error("TCP read error: Connection reset by peer"));
         assert!(!is_transport_write_error("Communication timeout: no response from device within 2500ms"));
     }
 
@@ -546,13 +608,13 @@ mod tests {
                 ..Default::default()
             };
             let mut outcome = CommandOutcome::Other;
-            assert!(exchange(&mut transport, &[1], 20, &mut outcome, &mut CommandLog::new(&[1])).is_err());
+            assert!(exchange(&mut transport, &[1], 20, &mut outcome, &mut CommandLog::new(&[1]), true).is_err());
             assert!(matches!(outcome, CommandOutcome::Other));
             assert_eq!(transport.writes.len(), 1);
         }
         let mut transport = MockSlowTransport::default();
         let mut outcome = CommandOutcome::Other;
-        assert!(exchange(&mut transport, &[1], 1, &mut outcome, &mut CommandLog::new(&[1])).is_err());
+        assert!(exchange(&mut transport, &[1], 1, &mut outcome, &mut CommandLog::new(&[1]), true).is_err());
         assert!(matches!(outcome, CommandOutcome::NoResponseTimeout));
         assert_eq!(transport.writes.len(), 1);
     }

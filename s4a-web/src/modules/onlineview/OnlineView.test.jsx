@@ -164,4 +164,41 @@ describe('OnlineView Component', () => {
     fireEvent.click(await screen.findByText('12345678'), { shiftKey: true });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('displays --.- and TIMEOUT badge on poll timeout and restores live value on recovery', async () => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([
+      { channel_id: 1, channel_name: 'Flow', current_value: 12.5, unit: 'm³/h', resolution: 1 },
+    ]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: 0x1230,
+      device_name: 'S403',
+      serial_number: '12345678',
+    });
+
+    const measurement = vi.spyOn(TauriSutoAPI, 'getMeasurementData').mockResolvedValue([
+      { channel_id: 1, current_value: -9999, value: -9999, status: 'timeout', unit: 'm³/h', resolution: 1 },
+    ]);
+
+    render(<OnlineView deviceInfo={{ transport: 'TCP', host: '192.168.1.100', port: 502 }} />);
+
+    await screen.findByText('Flow');
+    await liveDataSource.pollOnce();
+
+    await waitFor(() => {
+      expect(screen.getByText('--.-')).toBeInTheDocument();
+      expect(screen.getByText('TIMEOUT')).toBeInTheDocument();
+    });
+
+    // Connection returns -> live value and LIVE badge restored
+    measurement.mockResolvedValue([
+      { channel_id: 1, current_value: 25.4, value: 25.4, status: 'normal', unit: 'm³/h', resolution: 1 },
+    ]);
+    await liveDataSource.pollOnce();
+
+    await waitFor(() => {
+      expect(screen.getByText('25.4')).toBeInTheDocument();
+      expect(screen.getByText('LIVE')).toBeInTheDocument();
+    });
+  });
 });

@@ -139,7 +139,10 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
         }
         return updated;
       });
-      setLastUpdate(new Date());
+      const hasLiveSample = data.some((d) => d.status !== 'timeout');
+      if (hasLiveSample) {
+        setLastUpdate(new Date());
+      }
       setError(null);
     }
   }, [deviceKey]);
@@ -331,6 +334,16 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
     );
   }
 
+  const isTimedOut = isLive && channels.length > 0 && channels.every((ch) => ch.status === 'timeout');
+  const statusBadgeClass = !isLive
+    ? 'status-badge-paused'
+    : (isTimedOut ? 'status-badge-timeout' : 'status-badge-live');
+  const statusBadgeLabel = !isLive
+    ? (intl.get('ONLINE_PAUSED') || 'PAUSED')
+    : (isTimedOut
+      ? (intl.get('ONLINE_TIMEOUT') || 'TIMEOUT')
+      : (intl.get('ONLINE_LIVE') || 'LIVE'));
+
   return (
     <div className="online-view-container">
       {/* Top Device Status Panel */}
@@ -344,9 +357,9 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
           <div className="device-text-group">
             <h2 className="device-title">
               {deviceDisplayName}
-              <span className={`online-status-badge ${isLive ? 'status-badge-live' : 'status-badge-paused'}`}>
+              <span className={`online-status-badge ${statusBadgeClass}`}>
                 <span className="status-pulse-dot" />
-                {isLive ? (intl.get('ONLINE_LIVE') || 'LIVE') : (intl.get('ONLINE_PAUSED') || 'PAUSED')}
+                {statusBadgeLabel}
               </span>
             </h2>
             <div className="device-meta-row">
@@ -426,7 +439,7 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
                 <span className="suto-ch-count-badge">
                   {sensor.channels.length} {sensor.channels.length === 1 ? (intl.get('CHANNEL') || 'Channel') : (intl.get('ONLINE_CHANNELS') || 'Channels')}
                 </span>
-                <span className="suto-live-dot" />
+                <span className={`suto-live-dot ${sensor.channels.length > 0 && sensor.channels.every((c) => c.status === 'timeout') ? 'is-timeout' : ''}`} />
               </div>
             </div>
 

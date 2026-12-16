@@ -1258,6 +1258,66 @@ export class BleSutoManager {
   async getMeasurementData() {
     if (!this.cachedChannels.length) return [];
     const channels = [...this.cachedChannels].sort((a, b) => a.channel_id - b.channel_id);
+    const now = Date.now();
+    const TIMEOUT_SENTINEL = -9999;
+    const MAX_POLL_ERROR_LOGS = 10;
+
+    const makeTimeoutRow = (chConfig) => {
+      const chId = chConfig.channel_id;
+      const hist = this.historyBuffer.get(chId) || [];
+      return {
+        channel_id: chId,
+        id: chId,
+        current_value: TIMEOUT_SENTINEL,
+        value: TIMEOUT_SENTINEL,
+        status: 'timeout',
+        unit: chConfig.unit || '',
+        unit_in_ascii: chConfig.unit_in_ascii || chConfig.unit || '',
+        resolution: chConfig.resolution ?? 2,
+        realStartTime: [now - (hist.length * 1000)],
+        pointInterval: [1000],
+        measurementData: [hist.slice()],
+        min: hist.length ? Math.min(...hist) : 0,
+        max: hist.length ? Math.max(...hist) : 0,
+      };
+    };
+
+    const recordBlePollError = (msg) => {
+      this._consecutivePollErrors = (this._consecutivePollErrors || 0) + 1;
+      if (this._consecutivePollErrors <= MAX_POLL_ERROR_LOGS) {
+        TauriSutoAPI.logClientEvent('WARN', 'BLE_VAL', `BLE poll failed (${this._consecutivePollErrors}/${MAX_POLL_ERROR_LOGS}): ${msg}`);
+        if (this._consecutivePollErrors === MAX_POLL_ERROR_LOGS) {
+          TauriSutoAPI.logClientEvent('WARN', 'BLE_VAL', `Reached ${MAX_POLL_ERROR_LOGS} consecutive BLE poll errors; suppressing further repeated error logs until connection recovers.`);
+        }
+      }
+    };
+
+    const recordBlePollSuccess = () => {
+      if (this._consecutivePollErrors > 0) {
+        TauriSutoAPI.logClientEvent('INFO', 'BLE_VAL', `BLE connection restored after ${this._consecutivePollErrors} failed poll(s); live measurements resumed.`);
+        this._consecutivePollErrors = 0;
+        this._lastReconnectAttemptMs = 0;
+      }
+    };
+
+    // If BLE GATT disconnected, try periodic auto-reconnect (every 5s)
+    if (!this.isConnected()) {
+      const lastTry = this._lastReconnectAttemptMs || 0;
+      if (this.device && (now - lastTry >= 5000) && typeof this.resumeBleConnection === 'function') {
+        this._lastReconnectAttemptMs = now;
+        try {
+          await this.resumeBleConnection({ deviceId: this.device.id, name: this.device.name });
+        } catch (reconnErr) {
+          recordBlePollError(`Reconnect failed: ${reconnErr?.message || reconnErr}`);
+          return channels.map(makeTimeoutRow);
+        }
+      } else {
+        if (!this.device) {
+          recordBlePollError('BLE device not connected');
+        }
+        return channels.map(makeTimeoutRow);
+      }
+    }
 
     // Group configured channels into contiguous or near-contiguous clusters (gap <= 3)
     // exactly matching Rust commands.rs / suto_get_values
@@ -1279,7 +1339,8 @@ export class BleSutoManager {
 
     const result = [];
     const VALUE_SIZE = 7;
-    const now = Date.now();
+    let hadError = false;
+    let firstErrMsg = null;
 
     for (const { start, count } of ranges) {
       try {
@@ -1317,7 +1378,7 @@ export class BleSutoManager {
             this.historyBuffer.set(chId, []);
           }
           const hist = this.historyBuffer.get(chId);
-          if (val !== null) {
+          if (val !== null && val !== TIMEOUT_SENTINEL && val !== -8888) {
             hist.push(val);
             if (hist.length > 3600) hist.shift();
           }
@@ -1345,8 +1406,20 @@ export class BleSutoManager {
           });
         }
       } catch (pollErr) {
-        TauriSutoAPI.logClientEvent('DEBUG', 'BLE_VAL', `Polling range ${start}..=${start + count - 1} note: ${pollErr.message}`);
+        hadError = true;
+        if (!firstErrMsg) firstErrMsg = pollErr?.message || String(pollErr);
+        for (const chConfig of channels) {
+          if (chConfig.channel_id >= start && chConfig.channel_id < start + count) {
+            result.push(makeTimeoutRow(chConfig));
+          }
+        }
       }
+    }
+
+    if (hadError) {
+      recordBlePollError(firstErrMsg || 'Communication timeout');
+    } else if (result.length > 0) {
+      recordBlePollSuccess();
     }
 
     return result;

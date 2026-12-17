@@ -32,8 +32,8 @@ function calibrationDeviceInfo(sysInfo, deviceInfo) {
   const names = [sysInfo?.device_name, sysInfo?.model, deviceInfo?.device, deviceInfo?.name, deviceInfo?.device_description]
     .filter((name) => typeof name === 'string');
   return {
-    supported: [401, 421, 403, 423, 0x1203, 0x1230, 0x1231, 0x1232, 0x1233, 0x1234, 0x1235].includes(id)
-      || names.some((name) => /\bS\s?(?:401|421|403|423)(?!\d)/i.test(name)),
+    supported: [401, 421, 403, 423, 450, 451, 453, 0x1203, 0x1230, 0x1231, 0x1232, 0x1233, 0x1234, 0x1235].includes(id)
+      || names.some((name) => /\bS\s?(?:401|421|403|423|450|451|453)(?!\d)/i.test(name)),
     vacuum: [0x1232, 0x1233, 0x1235].includes(id)
       || names.some((name) => /\bS\s?(?:403|423)[-\s]?V(?:\b|[-_])/i.test(name)),
   };

@@ -118,6 +118,11 @@ describe('OnlineView Component', () => {
     ['S421 decimal hardware ID', { device_id: '4611' }],
     ['S421 model number', { device_id: 421 }],
     ['S421 name', { device_name: 'S 421 - 35188554' }],
+    ...[450, 451, 453].flatMap(model => [
+      [`S${model} model number`, { device_id: model }],
+      [`S${model} decimal model string`, { device_id: String(model) }],
+      [`S${model} advertised name`, { device_name: `S ${model} - 12345678` }],
+    ]),
   ])('opens and closes the hidden dialog for %s only on Shift-click', async (_label, sysInfo) => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
@@ -151,6 +156,7 @@ describe('OnlineView Component', () => {
   it.each([
     ['S418', 0x120e],
     ['S461', 0x1300],
+    ['S4500', 0],
   ])('does not open the dialog for %s even on Shift-click', async (deviceName, deviceId) => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
@@ -200,5 +206,25 @@ describe('OnlineView Component', () => {
       expect(screen.getByText('25.4')).toBeInTheDocument();
       expect(screen.getByText('LIVE')).toBeInTheDocument();
     });
+  });
+
+  it.each([450, 451, 453])('shows an error without writing when S%s calibration commands fail', async model => {
+    vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: model,
+      serial_number: '12345678',
+    });
+    const load = vi.spyOn(calibration, 'loadUserCalibration').mockRejectedValue(new Error('Device rejected calibration command'));
+    const write = vi.spyOn(calibration, 'writeUserCalibration');
+    const enable = vi.spyOn(calibration, 'setUserCalibrationEnabled');
+
+    render(<OnlineView deviceInfo={{ transport: 'BLE' }} isPaused />);
+    fireEvent.click(await screen.findByText('12345678'), { shiftKey: true });
+
+    expect(await screen.findByText('Device rejected calibration command')).toBeInTheDocument();
+    expect(load).toHaveBeenCalledWith(expect.any(AbortSignal), false);
+    expect(write).not.toHaveBeenCalled();
+    expect(enable).not.toHaveBeenCalled();
   });
 });

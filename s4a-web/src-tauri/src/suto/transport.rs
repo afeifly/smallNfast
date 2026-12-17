@@ -173,6 +173,11 @@ pub trait SutoTransport: Send + Sync {
         false
     }
 
+    /// Clone an independent handle sharing the same underlying connection if supported (e.g. TCP).
+    fn try_clone_transport(&self) -> Option<Box<dyn SutoTransport>> {
+        None
+    }
+
     /// Best-effort drain of any stale/late bytes left in the transport RX buffer
     /// after a timeout so the next request/response pair stays synchronized.
     fn drain_rx(&mut self) {
@@ -197,6 +202,9 @@ pub trait SutoTransport: Send + Sync {
     /// early via a fixed iteration counter), applies an inter-chunk idle cutoff only
     /// after bytes have started arriving, and fails fast on hard read/write errors.
     fn write_and_read(&mut self, packet: &[u8], timeout_ms: u32) -> Result<Vec<u8>, String> {
+        if !self.is_open() && self.supports_reconnect() {
+            let _ = self.reconnect(true);
+        }
         self.write_and_read_with_logging(packet, timeout_ms, true, None)
     }
 
@@ -416,8 +424,9 @@ fn is_response_complete(acc: &[u8]) -> bool {
             return false;
         }
         // In the SUTO DS310 protocol, full intermediate frames are always 192 bytes (0xC0).
-        // The final (or only) frame is strictly less than 192 bytes.
-        if frame_len < 192 {
+        // Any single-frame reply (including >192B replies like GET_IMG_FILE_INFO) or final
+        // multi-frame chunk has frame_len != 192.
+        if frame_len != 192 {
             return true;
         }
         offset = next_offset;
@@ -653,6 +662,12 @@ mod tests {
         let mut trailing = response;
         trailing.push(1);
         assert!(validate_command_response(&trailing).is_err());
+
+        // Single-frame responses larger than 192 bytes (e.g. GET_IMG_FILE_INFO 241B)
+        let large_single = pack_packet(1, &[0x3E; 237]);
+        assert_eq!(large_single.len(), 241);
+        assert!(is_response_complete(&large_single));
+        assert!(validate_command_response(&large_single).is_ok());
     }
 
     fn captured_command_events(packet: &[u8]) -> Vec<CommandLog> {

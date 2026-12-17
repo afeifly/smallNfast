@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import DatePicker from 'react-datepicker';
 import 'react-datepicker/dist/react-datepicker.css';
 import intl from 'react-intl-universal';
@@ -253,6 +253,16 @@ export default function ReadoutView({
   const [selectedScreenshots, setSelectedScreenshots] = useState(new Set());
   const [downloadingScreenshot, setDownloadingScreenshot] = useState(null);
   const [previewImage, setPreviewImage] = useState(null); // { name, url }
+  const readoutCancelledRef = useRef(false);
+
+  useEffect(() => {
+    readoutCancelledRef.current = false;
+    TauriSutoAPI.cancelReadout?.(false);
+    return () => {
+      readoutCancelledRef.current = true;
+      TauriSutoAPI.cancelReadout?.(true);
+    };
+  }, []);
 
   // Report state
   const [reportFilesList, setReportFilesList] = useState([]);
@@ -262,12 +272,24 @@ export default function ReadoutView({
   const [reportSortKey, setReportSortKey] = useState('time');
   const [reportSortDir, setReportSortDir] = useState('desc');
 
+const READOUT_MIN_COOLDOWN_MS = 3000;
+
+async function waitForReadoutCooldown(cancelledRef) {
+  const lastAt = _readoutSessionCache.lastReadoutAt || 0;
+  const elapsed = Date.now() - lastAt;
+  if (lastAt > 0 && elapsed < READOUT_MIN_COOLDOWN_MS) {
+    await new Promise((resolve) => setTimeout(resolve, READOUT_MIN_COOLDOWN_MS - elapsed));
+  }
+  return !cancelledRef.current;
+}
+
   // Fetch screenshots from device memory
   const fetchScreenshots = useCallback(async () => {
     if (TauriSutoAPI.getActiveTransport() === 'API') return;
     setLoadingDeviceData(true);
     try {
       const list = await TauriSutoAPI.getScreenshots();
+      if (readoutCancelledRef.current) return;
       const safeList = Array.isArray(list) ? list : [];
       setScreenshotsList(safeList);
       setSelectedScreenshots(new Set());
@@ -424,21 +446,26 @@ export default function ReadoutView({
 
   // Fetch real device data
   const refreshDeviceState = useCallback(async () => {
+    readoutCancelledRef.current = false;
+    TauriSutoAPI.cancelReadout?.(false);
     setLoadingDeviceData(true);
     setReadResult(null);
     try {
+      if (!(await waitForReadoutCooldown(readoutCancelledRef))) return;
       const onlineCache = getOnlineCache();
       const isOnlineCached = onlineCache.hasFetched && (!deviceInfo || onlineCache.deviceKey === deviceKey);
 
       const sInfo = isOnlineCached && onlineCache.sysInfo
         ? onlineCache.sysInfo
         : await TauriSutoAPI.getSystemInfo();
+      if (readoutCancelledRef.current) return;
       setSysInfo(sInfo || null);
 
       const dType = resolveLoggerType(deviceInfo, sInfo);
       let lStatus = null;
       if (dType === 's418' || dType === 's461' || dType === 's403') {
         lStatus = await TauriSutoAPI.getLoggerStatus();
+        if (readoutCancelledRef.current) return;
         if (lStatus?.start_time && lStatus?.end_time) {
           const sDate = new Date(lStatus.start_time * 1000);
           const eDate = new Date(lStatus.end_time * 1000);
@@ -453,22 +480,8 @@ export default function ReadoutView({
       const chs = isOnlineCached && onlineCache.channels
         ? onlineCache.channels
         : await TauriSutoAPI.getChannels();
+      if (readoutCancelledRef.current) return;
       setDeviceChannels(chs || []);
-
-      // Only query screenshots for devices that actually support it (DS310, S600, S605, S606)
-      // Never query screenshots for S332 or WebAPI devices
-      const activeTrans = TauriSutoAPI.getActiveTransport() || deviceInfo?.transport;
-      const isApiDevice = activeTrans === 'API' || dType === 's332';
-      let sShots = [];
-      if (!isApiDevice && dType !== 's418' && dType !== 's461' && dType !== 's403') {
-        try {
-          sShots = await TauriSutoAPI.getScreenshots();
-        } catch (e) {
-          console.warn('[ReadoutView] Querying screenshots failed:', e);
-        }
-      }
-      setScreenshotsList(sShots || []);
-      setSelectedScreenshots(new Set());
 
       let files = [];
       if (dType !== 's418' && dType !== 's461' && dType !== 's403') {
@@ -478,6 +491,7 @@ export default function ReadoutView({
           console.warn('[ReadoutView] Querying logger files failed:', e);
         }
       }
+      if (readoutCancelledRef.current) return;
       const sortedFiles = [...(files || [])].sort((a, b) =>
         (b.startTime || '').localeCompare(a.startTime || '')
       );
@@ -493,11 +507,13 @@ export default function ReadoutView({
       if (typeof TauriSutoAPI.getDiskCapacity === 'function') {
         try {
           disk = await TauriSutoAPI.getDiskCapacity();
+          if (readoutCancelledRef.current) return;
           setDiskCapacity(disk);
         } catch (e) {
           // ignore
         }
       }
+      if (readoutCancelledRef.current) return;
 
       updateReadoutCache({
         deviceKey,
@@ -507,12 +523,12 @@ export default function ReadoutView({
         sysInfo: sInfo || null,
         deviceChannels: chs || [],
         loggerStatus: lStatus || null,
-        screenshotsList: sShots || [],
         diskCapacity: disk || null,
       });
     } catch (e) {
       console.warn('[ReadoutView] Querying device info failed:', e);
     } finally {
+      _readoutSessionCache.lastReadoutAt = Date.now();
       setLoadingDeviceData(false);
     }
   }, [deviceKey, selectedFileIdx]);

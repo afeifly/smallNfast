@@ -29,6 +29,7 @@ pub fn run() {
             suto::suto_get_system_info,
             suto::suto_get_logger_status,
             suto::suto_get_logger_files,
+            suto::suto_cancel_readout,
             suto::suto_read_s461_log,
             suto::suto_read_s403_log,
             suto::suto_read_s418_log,

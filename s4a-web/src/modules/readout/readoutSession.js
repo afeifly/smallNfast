@@ -129,6 +129,7 @@ export const _readoutSessionCache = {
   loggerStatus: null,
   screenshotsList: [],
   diskCapacity: null,
+  lastReadoutAt: 0,
 };
 
 export function updateReadoutCache(data) {
@@ -146,5 +147,6 @@ export function clearReadoutCache() {
     loggerStatus: null,
     screenshotsList: [],
     diskCapacity: null,
+    lastReadoutAt: 0,
   });
 }

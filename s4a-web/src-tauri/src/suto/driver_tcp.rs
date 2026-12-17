@@ -367,6 +367,12 @@ impl SutoTransport for TcpTransport {
         !self.host.is_empty() && self.port != 0
     }
 
+    fn try_clone_transport(&self) -> Option<Box<dyn SutoTransport>> {
+        self.try_clone()
+            .ok()
+            .map(|cloned| Box::new(cloned) as Box<dyn SutoTransport>)
+    }
+
     fn reconnect(&mut self, log_errors: bool) -> Result<(), String> {
         if self.host.is_empty() || self.port == 0 {
             return Err("TCP endpoint not configured".into());

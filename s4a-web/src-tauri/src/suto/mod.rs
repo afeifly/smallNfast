@@ -152,6 +152,10 @@ pub struct SutoState {
     pub tcp_devices: Mutex<std::collections::HashMap<String, TcpDeviceSession>>,
     pub last_values_cache: Mutex<Option<(std::time::Instant, Vec<MeasurementValue>)>>,
     pub single_poll_health: Mutex<PollHealthState>,
+    pub bus_io_lock: Mutex<()>,
+    pub readout_cancelled: std::sync::atomic::AtomicBool,
+    pub last_logger_access_code: Mutex<Option<[u8; 2]>>,
+    pub last_logger_finished_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl SutoState {
@@ -165,8 +169,19 @@ impl SutoState {
             tcp_devices: Mutex::new(std::collections::HashMap::new()),
             last_values_cache: Mutex::new(None),
             single_poll_health: Mutex::new(PollHealthState::default()),
+            bus_io_lock: Mutex::new(()),
+            readout_cancelled: std::sync::atomic::AtomicBool::new(false),
+            last_logger_access_code: Mutex::new(None),
+            last_logger_finished_at: Mutex::new(None),
         }
     }
+}
+
+#[tauri::command]
+pub fn suto_cancel_readout(cancelled: bool, state: State<'_, SutoState>) {
+    state
+        .readout_cancelled
+        .store(cancelled, std::sync::atomic::Ordering::Relaxed);
 }
 
 // ---- Tauri Commands ----
@@ -252,19 +267,39 @@ pub async fn suto_connect_tcp(
     log_event("INFO", "SUTO_IPC", &format!("suto_connect_tcp called with {}:{}", host, port), None);
 
     let endpoint = format!("{}:{}", host, port);
-    {
+    let reused_session = {
         let tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = tcp_map.get(&endpoint) {
             if existing.transport.is_open() && !existing.channels.is_empty() {
-                log_event(
-                    "INFO",
-                    "SUTO_IPC",
-                    &format!("TCP session for {} already active with {} channels, reusing existing connection", endpoint, existing.channels.len()),
-                    None,
-                );
-                return Ok(existing.dev_addr);
+                Some((
+                    existing.dev_addr,
+                    existing.channels.len(),
+                    existing.transport.try_clone_transport(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((dev_addr, channel_len, cloned_transport)) = reused_session {
+        if let Some(cloned) = cloned_transport {
+            let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
+            if t_lock.as_ref().is_none_or(|t| !t.is_open()) {
+                *t_lock = Some(cloned);
             }
         }
+        log_event(
+            "INFO",
+            "SUTO_IPC",
+            &format!(
+                "TCP session for {} already active with {} channels, reusing existing connection",
+                endpoint, channel_len
+            ),
+            None,
+        );
+        return Ok(dev_addr);
     }
 
     let mut tcp = driver_tcp::TcpTransport::new();
@@ -583,6 +618,7 @@ fn read_device_channels(state: &SutoState) -> Result<Vec<ChannelInfo>, String> {
             );
         }
 
+        let _io_guard = state.bus_io_lock.lock().map_err(|e| e.to_string())?;
         let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
         let transport = t_lock.as_mut().ok_or("Device not connected")?;
 
@@ -974,7 +1010,19 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
         }
     }
 
-    // 1. If we have multiple TCP devices connected (e.g. 502, 503, 504), poll each connected device
+    // 1. If another command (e.g. logger/screenshot readout) owns the bus, skip this poll tick
+    // instead of colliding on the TCP socket or queueing behind a long transfer.
+    let _io_guard = match state.bus_io_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
+            return Ok(cache
+                .as_ref()
+                .map(|(_, vals)| vals.clone())
+                .unwrap_or_default());
+        }
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
     let has_tcp_devices = {
         let tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
         !tcp_map.is_empty()
@@ -982,25 +1030,56 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
 
     if has_tcp_devices {
         let mut all_values = Vec::new();
-        let mut tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
-        for (_endpoint, dev) in tcp_map.iter_mut() {
-            let mut dev_vals = poll_device_channels_values(
-                &mut dev.transport,
-                dev.dev_addr,
-                &dev.channels,
-                dev.device_info,
-                &mut dev.poll_health,
-            );
-            let dev_id_str = dev.serial_number.as_ref()
-                .map(|sn| format!("dev_tcp_sn_{}", sn))
-                .unwrap_or_else(|| format!("dev_tcp_{}_{}", dev.host.replace('.', "_"), dev.port));
-            for v in dev_vals.iter_mut() {
-                v.device = dev.device_name.clone();
-                v.device_id = Some(dev_id_str.clone());
-                v.serial_number = dev.serial_number.clone();
-                v.port = Some(dev.port);
+        let mut reconnected_transport: Option<Box<dyn SutoTransport>> = None;
+        {
+            let mut tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
+            for (_endpoint, dev) in tcp_map.iter_mut() {
+                let was_open = dev.transport.is_open();
+                let mut dev_vals = poll_device_channels_values(
+                    &mut dev.transport,
+                    dev.dev_addr,
+                    &dev.channels,
+                    dev.device_info,
+                    &mut dev.poll_health,
+                );
+                if !was_open && dev.transport.is_open() {
+                    if let Some(cloned) = dev.transport.try_clone_transport() {
+                        reconnected_transport = Some(cloned);
+                    }
+                }
+                let dev_id_str = dev.serial_number.as_ref()
+                    .map(|sn| format!("dev_tcp_sn_{}", sn))
+                    .unwrap_or_else(|| format!("dev_tcp_{}_{}", dev.host.replace('.', "_"), dev.port));
+                for v in dev_vals.iter_mut() {
+                    v.device = dev.device_name.clone();
+                    v.device_id = Some(dev_id_str.clone());
+                    v.serial_number = dev.serial_number.clone();
+                    v.port = Some(dev.port);
+                }
+                all_values.append(&mut dev_vals);
             }
-            all_values.append(&mut dev_vals);
+        }
+        if let Some(cloned) = reconnected_transport {
+            let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
+            *t_lock = Some(cloned);
+        } else {
+            let needs_sync = {
+                let t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
+                t_lock.as_ref().is_none_or(|t| !t.is_open())
+            };
+            if needs_sync {
+                let fallback_clone = {
+                    let tcp_map = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
+                    tcp_map
+                        .values()
+                        .find(|dev| dev.transport.is_open())
+                        .and_then(|dev| dev.transport.try_clone_transport())
+                };
+                if let Some(cloned) = fallback_clone {
+                    let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
+                    *t_lock = Some(cloned);
+                }
+            }
         }
         let has_live_value = all_values.iter().any(|v| v.status != "timeout");
         if !all_values.is_empty() && has_live_value {
@@ -1333,32 +1412,111 @@ pub async fn suto_get_logger_files(
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
 
     log_event("INFO", "SUTO_LOGGER", "Querying device recorded logger files...", None);
+    state
+        .readout_cancelled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    // S331 firmware enforces a ~5s cooldown after ACT_LOGGER_READING_FINISHED (03 FF 0C) before
+    // granting a new access code (03 FF 04). Wait before acquiring bus_io_lock so live polling
+    // continues uninterrupted and leaving the Readout page cancels immediately.
+    const LOGGER_SESSION_COOLDOWN_MS: u64 = 5200;
+    loop {
+        if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let remaining = {
+            let last_at = state
+                .last_logger_finished_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            last_at.and_then(|ts| {
+                let target = std::time::Duration::from_millis(LOGGER_SESSION_COOLDOWN_MS);
+                target.checked_sub(ts.elapsed())
+            })
+        };
+        match remaining {
+            Some(rem) if !rem.is_zero() => {
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(100)));
+            }
+            _ => break,
+        }
+    }
+
+    let _io_guard = state.bus_io_lock.lock().map_err(|e| e.to_string())?;
+    if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    // Give the S331 firmware a brief settle gap after any preceding poll/screenshot command
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // Release any leftover access code from a previously interrupted session before requesting a new one
+    if let Some(prev_code) = state.last_logger_access_code.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
+        if let Some(transport) = t_lock.as_mut() {
+            let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_READING_FINISHED, prev_code[0], prev_code[1]];
+            let _ = transport.write_and_read(&pack_packet(addr, &cmd), 1000);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     // 1. Request access code (CTY_LOGGER=0x03, SUB=0xFF, ACT_LOGGER_REQUEST_ACCESS_CODE=0x04)
-    let access_code: [u8; 2] = {
-        let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
-        let transport = t_lock.as_mut().ok_or("Device not connected")?;
-        let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_REQUEST_ACCESS_CODE];
-        let pkt = pack_packet(addr, &cmd);
-        match transport.write_and_read(&pkt, 2500) {
-            Ok(raw) => {
-                let deframed = deframe_multi_frame(&raw).unwrap_or_default();
-                if deframed.len() >= 2 {
-                    [deframed[0], deframed[1]]
-                } else {
-                    [0, 0]
+    // Retry once after 150ms if the device was still transitioning out of a previous command.
+    let (access_code, has_access_lock): ([u8; 2], bool) = {
+        let mut result = ([0, 0], false);
+        for attempt in 0..2 {
+            if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
+            let transport = t_lock.as_mut().ok_or("Device not connected")?;
+            let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_REQUEST_ACCESS_CODE];
+            let pkt = pack_packet(addr, &cmd);
+            match transport.write_and_read(&pkt, 2500) {
+                Ok(raw) => {
+                    let deframed = deframe_multi_frame(&raw).unwrap_or_default();
+                    if deframed.len() >= 2 {
+                        let code = [deframed[0], deframed[1]];
+                        *state.last_logger_access_code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
+                        result = (code, true);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log_event("WARN", "SUTO_LOGGER", &format!("Request access code warning: {}", e), None);
+                    if is_transport_write_error(&e) {
+                        return Err(e);
+                    }
+                    transport.drain_rx();
                 }
             }
-            Err(e) => {
-                log_event("WARN", "SUTO_LOGGER", &format!("Request access code warning: {}", e), None);
-                if is_transport_write_error(&e) {
-                    return Err(e);
-                }
-                transport.drain_rx();
-                [0, 0]
+            if attempt == 0 {
+                drop(t_lock);
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
         }
+        result
     };
+
+    let finish_logger_session = |state: &State<'_, SutoState>| {
+        if has_access_lock {
+            if let Ok(mut t_lock) = state.transport.lock() {
+                if let Some(transport) = t_lock.as_mut() {
+                    let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_READING_FINISHED, access_code[0], access_code[1]];
+                    let _ = transport.write_and_read(&pack_packet(addr, &cmd), 1500);
+                }
+            }
+            *state.last_logger_access_code.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *state.last_logger_finished_at.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::time::Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        finish_logger_session(&state);
+        return Ok(Vec::new());
+    }
 
     // 2. Query file count:
     // First try ACT_LOGGER_GET_FILE_NUMBER (0x03, 0xFF, 0x12) for DS310 / S330 / S331
@@ -1380,6 +1538,8 @@ pub async fn suto_get_logger_files(
             }
             Err(e) if is_transport_write_error(&e) => {
                 log_event("WARN", "SUTO_LOGGER", &format!("Aborting logger file count on write error: {}", e), None);
+                drop(t_lock);
+                finish_logger_session(&state);
                 return Err(e);
             }
             Err(_) => {
@@ -1390,7 +1550,7 @@ pub async fn suto_get_logger_files(
     };
 
     // Fallback: If 0 or error, also check S600 ACT_LOGGER_GET_CSD_FILE_NUMBER (0x03, 0xFF, 0x24)
-    if file_count == 0 {
+    if file_count == 0 && !state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
         let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
         if let Some(transport) = t_lock.as_mut() {
             let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_GET_CSD_FILE_NUMBER];
@@ -1409,7 +1569,8 @@ pub async fn suto_get_logger_files(
 
     log_event("INFO", "SUTO_LOGGER", &format!("Device reported {} logger session file(s)", file_count), None);
 
-    if file_count == 0 {
+    if file_count == 0 || state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        finish_logger_session(&state);
         return Ok(Vec::new());
     }
 
@@ -1419,6 +1580,9 @@ pub async fn suto_get_logger_files(
     let batch_size = 10u32;
 
     while current_idx < file_count {
+        if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let batch_num = (file_count - current_idx).min(batch_size);
         let control = if current_idx == 0 { 0u8 } else { 1u8 };
         let length = (161 * batch_num + 1) as u16;
@@ -1434,8 +1598,14 @@ pub async fn suto_get_logger_files(
                 access_code[0], access_code[1],
             ];
             let pkt = pack_packet(addr, &cmd);
-            let raw = transport.write_and_read(&pkt, 5000)?;
-            deframe_multi_frame(&raw)?
+            match transport.write_and_read(&pkt, 5000).and_then(|raw| deframe_multi_frame(&raw)) {
+                Ok(data) => data,
+                Err(e) => {
+                    drop(t_lock);
+                    finish_logger_session(&state);
+                    return Err(e);
+                }
+            }
         };
 
         if info_res.is_empty() {
@@ -1527,14 +1697,7 @@ pub async fn suto_get_logger_files(
     }
 
     // 4. Release access right / finish reading
-    {
-        let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
-        if let Some(transport) = t_lock.as_mut() {
-            let cmd = [CTY_LOGGER, 0xFF, ACT_LOGGER_READING_FINISHED, access_code[0], access_code[1]];
-            let pkt = pack_packet(addr, &cmd);
-            let _ = transport.write_and_read(&pkt, 1500);
-        }
-    }
+    finish_logger_session(&state);
 
     // Sort by start_time descending (latest time on top)
     list.sort_by(|a, b| b.start_time.cmp(&a.start_time));
@@ -2839,6 +3002,15 @@ pub async fn suto_get_screenshots(
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
 
     log_event("INFO", "SUTO_SCREENSHOT", "Querying device screenshot count (0x09/0x08/0x0D)...", None);
+    state
+        .readout_cancelled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let _io_guard = state.bus_io_lock.lock().map_err(|e| e.to_string())?;
+    if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
 
     // 1. Get image file count
     let count_res = {
@@ -2866,6 +3038,9 @@ pub async fn suto_get_screenshots(
     let mut current_idx = 0u32;
 
     while current_idx < count {
+        if state.readout_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let batch_num = (count - current_idx).min(10);
         let info_res = {
             let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
@@ -3659,6 +3834,19 @@ mod poll_recovery_tests {
             true
         }
 
+        fn try_clone_transport(&self) -> Option<Box<dyn SutoTransport>> {
+            if !self.open {
+                return None;
+            }
+            Some(Box::new(FlakyReconnectTransport {
+                open: self.open,
+                fail_writes: self.fail_writes,
+                reconnect_should_succeed: self.reconnect_should_succeed,
+                reconnect_calls: self.reconnect_calls,
+                reply_value: self.reply_value,
+            }))
+        }
+
         fn write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize, String> {
             if !self.open {
                 return Err("TCP stream not open".into());
@@ -3792,6 +3980,68 @@ mod poll_recovery_tests {
         assert!(logs_after
             .iter()
             .any(|l| l.tag == "SUTO_VAL" && l.message.contains("Connection restored after 15 failed poll(s)")));
+    }
+
+    #[test]
+    fn test_tcp_reconnect_syncs_primary_state_transport() {
+        let state = SutoState::new();
+        let channels = vec![ChannelInfo {
+            id: 1,
+            unit: "m³/h".to_string(),
+            resolution: 2,
+            ..Default::default()
+        }];
+
+        state.tcp_devices.lock().unwrap().insert(
+            "192.168.1.100:502".into(),
+            TcpDeviceSession {
+                endpoint: "192.168.1.100:502".into(),
+                host: "192.168.1.100".into(),
+                port: 502,
+                transport: Box::new(FlakyReconnectTransport {
+                    open: false,
+                    fail_writes: false,
+                    reconnect_should_succeed: true,
+                    reconnect_calls: 0,
+                    reply_value: 12.34,
+                }),
+                dev_addr: 1,
+                device_info: None,
+                channels,
+                serial_number: None,
+                device_name: None,
+                poll_health: PollHealthState::default(),
+            },
+        );
+
+        *state.transport.lock().unwrap() = Some(Box::new(FlakyReconnectTransport {
+            open: false,
+            fail_writes: false,
+            reconnect_should_succeed: false,
+            reconnect_calls: 0,
+            reply_value: 0.0,
+        }));
+
+        let values = poll_native_values_blocking(&state).unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].status, "normal");
+        assert!(state.transport.lock().unwrap().as_ref().is_some_and(|t| t.is_open()));
+    }
+
+    #[test]
+    fn test_write_and_read_reconnects_closed_transport() {
+        let mut transport = FlakyReconnectTransport {
+            open: false,
+            fail_writes: false,
+            reconnect_should_succeed: true,
+            reconnect_calls: 0,
+            reply_value: 7.5,
+        };
+        let pkt = pack_packet(1, &[0x03, 0xFF, 0x04]);
+        let res = transport.write_and_read(&pkt, 500);
+        assert!(res.is_ok());
+        assert!(transport.is_open());
+        assert_eq!(transport.reconnect_calls, 1);
     }
 }
 

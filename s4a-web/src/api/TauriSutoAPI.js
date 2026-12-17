@@ -2122,6 +2122,21 @@ export const TauriSutoAPI = {
   },
 
   /**
+   * Signal native readout/screenshot enumeration to skip remaining steps when leaving the page.
+   * @param {boolean} [cancelled=true]
+   */
+  async cancelReadout(cancelled = true) {
+    if (!hasTauri() || activeTransport === 'API' || activeTransport === 'BLE_WEB') {
+      return;
+    }
+    try {
+      await invoke('suto_cancel_readout', { cancelled: Boolean(cancelled) });
+    } catch (_) {
+      // ignore if backend does not support or is disconnected
+    }
+  },
+
+  /**
    * Read screenshot binary image bytes (BMP) from device
    * @param {string} name
    * @param {number} size

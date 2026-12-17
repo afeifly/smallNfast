@@ -39,6 +39,22 @@ STDB supports file details, charts, tables, compressor analysis and CSV/Excel ex
 
 Exports include all channels and records in the combined view, create separate files and do not change the STDB sources. Large exports require a browser with streaming file-save support; Excel exports are also subject to its worksheet row limit. Data Studio, consumption reports and CSD export are currently unavailable for STDB.
 
+### Device initialization
+
+BLE connections (native desktop and Web Bluetooth) send `GET_DEVICE_ID` first; the editable advertised name is display-only, not used to select the initialization path. Standalone sensors and all unknown IDs skip `A`, `GET_MAX_CHANNELS` and `GET_CHANNEL_COUNT`, and scan channel settings in the range 1–10. S453 hardware ID is `0x1014` (decimal `4116`). Ten is a scan limit, not a reported channel count. Serial and firmware use individual system-info queries; unavailable metadata is not invented. A failed or incomplete initial ID query reports an error instead of guessing a display profile.
+
+Display firmware retains the numeric byte from `A`, divided by 100. Sensor firmware comes from `GET_FIRMWARE_VERSION`: numeric single-byte or little-endian four-byte replies are divided by 100 (`64 00 00 00` becomes `1.00`, not `d`). Existing printable text-version replies remain supported. Empty or malformed payloads are reported instead of displaying guessed firmware.
+
+Native live polling follows the same sensor/unknown profile even when no channel descriptors are cached: it reads values for channels 1–10 without probing channel counts. S461/S463 use local model names and do not query the unsupported device-name or calibration-date commands. Unknown IDs only attempt basic serial/firmware metadata, not device-name or calibration-date queries.
+
+Only explicitly recognized display devices, including S120 (`0x104B`), S330/S331, S551, S600/S601/S602, S605/S606 and DP500/520, retain `A` discovery for serial and firmware and query the maximum channel count. Display devices use local model names rather than sensor-specific name/firmware queries. Native USB/Ethernet discovery still starts with `A`; their channel scans use the same ID-based display versus sensor/unknown distinction. Logger selection and calibration eligibility are unchanged.
+
+S450, S451 and S453 are metadata-only devices. `METADATA_ONLY_DEVICE_IDS` contains model-number IDs `450`, `451`, `453` and S453 hardware ID `0x1014`. They show device ID, name, serial and firmware without requesting channel configuration or polling live values, even if stale channels are cached. Online View labels them **METADATA ONLY** and hides polling controls. BLE still starts with `GET_DEVICE_ID`, never `A` for these IDs; metadata reads do not request calibration date. Explicit Shift-click calibration remains available. S403/S423 remain normal sensors with channel discovery and live-value polling. These profiles apply after BLE service discovery succeeds; they cannot prevent a device disconnecting during GATT service discovery.
+
+### Online values
+
+Online View displays numeric values using each channel's resolution (for example `960.200` at three decimal places). Missing, invalid or non-finite numeric values display as `--.-`, as do the exact sentinel values `-9999` (including communication timeouts) and `-8888`. An unusable numeric live sample produces an `ONLINE_VAL` warning with the device, channel, received value and measurement status. Repeated unusable samples for that channel are suppressed until a numeric reading returns. A successful command does not necessarily mean its measurements are valid.
+
 ### User calibration
 
 For an S401, S421, S403 or S423 connected over BLE, Shift-click its serial number in Online View to open user calibration. S421 (`0x1203`, decimal `4611`) uses the same standalone-sensor and user-calibration handling as S401. S403/S423 variants are recognized by ID; S401 requires a matching model name or model number. Add two to fifteen actual/reference flow points and confirm **Save to device**. Changes to points or the calibration switch are staged until saved; the switch can also be changed directly when the displayed points match the device. Background live polling pauses while the dialog is open and resumes according to its previous state after closing; the dialog continues reading calibration flow. Use **Close** to dismiss the dialog (Escape and backdrop clicks do not close it). Closing the dialog does not change the device. If a write fails, reload and verify the device's calibration before retrying. No calibration data is uploaded.
@@ -46,6 +62,10 @@ For an S401, S421, S403 or S423 connected over BLE, Shift-click its serial numbe
 S450, S451 and S453 can also open this dialog by model name or model number. They currently use the same calibration commands as S401; compatibility has not been verified on hardware. If loading fails, the error is displayed and no calibration is written. Check device compatibility and existing calibration before saving.
 
 ### Command diagnostics
+
+Live-value polling logs the first ten successful `GET_ONLINE_VALUES` commands per device connection, then suppresses routine command and TX/RX entries while measurements continue. A failed value command reopens the window for another ten successes and retains its full failure details, subject to the existing ten-consecutive-poll-error limit. Setup, metadata, calibration and write commands remain fully logged. This applies to Web BLE and native desktop polling (including LAN clients).
+
+New diagnostic entries use local time with milliseconds and an explicit UTC offset, for example `2026-12-17 10:39:04.392 +08:00`. Native logs (including the log file and LAN clients) use the native host's timezone; browser-only logs use the browser's timezone. Displayed and copied entries retain that offset. Existing log entries are not rewritten.
 
 In **System & Diagnostic Logs**, choose **Commands Only** for a newest-first view of SUTO protocol transactions (Web BLE and native desktop transports). Each command updates from RUNNING to SUCCESS or FAILED. Success requires a complete response with valid checksums and a successful device status. Failed entries show the full requested TX frame, exact RX bytes (including partial responses), and the reason. Unsent and unconfirmed transmissions are marked separately from no response. Successful entries stay compact; **Copy All** includes failure details. This view does not send commands or retry them.
 

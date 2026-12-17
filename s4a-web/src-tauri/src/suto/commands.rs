@@ -136,6 +136,7 @@ pub const DEVICE_TYPE_S550_P4: u16 = 0x1061;
 pub const DEVICE_TYPE_S550_P6: u16 = 0x1062;
 
 // Standalone Sensors
+pub const DEVICE_TYPE_S453: u16 = 0x1014;
 pub const DEVICE_TYPE_S401: u16 = 0x1049;
 pub const DEVICE_TYPE_S421: u16 = 0x1203;
 pub const DEVICE_TYPE_S120: u16 = 0x104B;
@@ -149,6 +150,12 @@ pub const DEVICE_TYPE_S403_V: u16 = 0x1232;
 pub const DEVICE_TYPE_S423_V: u16 = 0x1233;
 pub const DEVICE_TYPE_S461: u16 = 0x1300;
 pub const DEVICE_TYPE_S463: u16 = 0x1302;
+
+pub const METADATA_ONLY_DEVICE_IDS: [u16; 4] = [450, 451, 453, DEVICE_TYPE_S453];
+
+pub fn is_metadata_only_device(id: u16) -> bool {
+    METADATA_ONLY_DEVICE_IDS.contains(&id)
+}
 
 /// Check whether a device identification represents an S403 / S423 thermal mass flow meter
 pub fn is_s403_family(id: u16) -> bool {
@@ -181,6 +188,16 @@ pub fn is_hub_device(id: u16) -> bool {
     )
 }
 
+pub fn is_display_device(id: u16) -> bool {
+    is_hub_device(id)
+        || matches!(
+            id,
+            DEVICE_TYPE_S120 | 0x1069..=0x106f | 0x1071 | 0x1073 | 0x107e
+                | 0x109a | 0x109b | 0x121e..=0x1224
+                | DEVICE_TYPE_S505_DP500 | DEVICE_TYPE_S505_DP520
+        )
+}
+
 /// Check whether a device is a standalone flow/dewpoint sensor (e.g. S403/S423,
 /// S461/S463, S418/S415/S419, S401/S421, S120) that does NOT support Color Display
 /// screenshots (0x09/0x08/0x0D) or S331/S600 hub session file lists (0x03/0xFF/0x04,0x12,0x24).
@@ -204,7 +221,7 @@ pub fn is_standalone_flow_meter(id: u16, name_hint: Option<&str>) -> bool {
 
     if is_s403_family(id)
         || is_s461_family(id)
-        || matches!(id, DEVICE_TYPE_S401 | DEVICE_TYPE_S421 | DEVICE_TYPE_S120 | 403 | 421 | 423 | 461 | 463 | 418)
+        || matches!(id, DEVICE_TYPE_S401 | DEVICE_TYPE_S421 | DEVICE_TYPE_S453 | DEVICE_TYPE_S120 | 403 | 421 | 423 | 461 | 463 | 418)
         || (id >= DEVICE_TYPE_S418_MIN && id <= DEVICE_TYPE_S418_MAX)
     {
         return true;
@@ -230,16 +247,46 @@ pub fn is_standalone_flow_meter(id: u16, name_hint: Option<&str>) -> bool {
     false
 }
 
-/// Decoded device information from the discovery (`'A'` / 0x41) reply.
-/// Mirrors CSLib `CSCOMM_DEVICE_ID` (8-byte struct).
+/// Device identity with optional discovery metadata.
+/// Full discovery mirrors CSLib `CSCOMM_DEVICE_ID` (8-byte struct).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeviceInfo {
     pub bus_version: u8,
     pub identification: u16,
     pub software_version: u8,
+    pub serial_number: u32,
+    /// Only GET_DEVICE_ID has been read; serial and firmware are not populated.
+    pub identification_only: bool,
 }
 
 impl DeviceInfo {
+    pub fn uses_sensor_metadata_queries(&self, name_hint: Option<&str>) -> bool {
+        if is_display_device(self.identification) {
+            return false;
+        }
+        matches!(
+            self.identification,
+            DEVICE_TYPE_S401 | DEVICE_TYPE_S421 | DEVICE_TYPE_S453
+                | 401 | 403 | 421 | 423 | 450 | 451 | 453 | 461 | 463 | 418
+                | 0x120e..=0x1219 | 0x122b..=0x122e | 0x1230..=0x1235
+                | DEVICE_TYPE_S461 | DEVICE_TYPE_S463
+        ) || is_standalone_flow_meter(0, name_hint)
+            || name_hint.is_some_and(|name| {
+                let normalized = name.to_lowercase().replace(' ', "");
+                ["s450", "s451", "s453"].iter().any(|model| normalized.contains(model))
+            })
+    }
+
+    pub fn system_info(&self) -> SystemInfo {
+        SystemInfo {
+            serial_number: (!self.identification_only).then(|| format!("{:08}", self.serial_number)),
+            device_id: Some(self.identification),
+            firmware_version: (!self.identification_only).then(|| format!("{:.2}", self.software_version_f32())),
+            device_name: device_model_name(self.identification).map(str::to_string),
+            ..Default::default()
+        }
+    }
+
     /// Firmware version encoded as `raw / 100` (e.g. 0xCD -> 2.05).
     pub fn software_version_f32(&self) -> f32 {
         self.software_version as f32 / 100.0
@@ -256,15 +303,67 @@ impl DeviceInfo {
 /// Parse the raw `'A'` (0x41) device-info reply frame:
 /// `[addr][len][status][bus_version][ident_lo][ident_hi][sw][serial(4)][cksum][0]`.
 pub fn parse_device_info(frame: &[u8]) -> Option<DeviceInfo> {
-    if frame.len() < 11 || frame[2] != super::protocol::COMM_SUCCESSFUL_CHAR {
+    if frame.len() < 13 || frame[1] < 13 || frame[1] as usize > frame.len() {
         return None;
     }
-    let p = &frame[3..];
+    let payload = super::protocol::parse_single_frame(frame).ok()?;
+    if payload.len() < 8 {
+        return None;
+    }
+    let p = &payload;
     Some(DeviceInfo {
         bus_version: p[0],
         identification: u16::from_le_bytes([p[1], p[2]]),
         software_version: p[3],
+        serial_number: u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+        identification_only: false,
     })
+}
+
+pub fn parse_sensor_firmware(payload: &[u8]) -> Result<String, String> {
+    if payload.len() > 1 {
+        if let Ok(text) = std::str::from_utf8(payload) {
+            let version = text.trim_end_matches('\0').trim();
+            if version.len() > 1 && version.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
+                return Ok(version.to_string());
+            }
+        }
+    }
+    let version = match payload {
+        [version] => *version as u32,
+        [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]),
+        _ => return Err(format!("Invalid sensor firmware payload ({} bytes)", payload.len())),
+    };
+    Ok(format!("{}.{:02}", version / 100, version % 100))
+}
+
+pub fn device_model_name(id: u16) -> Option<&'static str> {
+    match id {
+        0x1068 => Some("SUTO S600"),
+        0x1069 => Some("SUTO S600-1"),
+        0x106f => Some("SUTO S600-AC"),
+        0x1049 => Some("SUTO S132"),
+        DEVICE_TYPE_S120 => Some("SUTO S120"),
+        DEVICE_TYPE_S421 => Some("SUTO S421"),
+        450 => Some("SUTO S450"),
+        451 => Some("SUTO S451"),
+        DEVICE_TYPE_S453 | 453 => Some("SUTO S453"),
+        0x121e => Some("SUTO S605I"),
+        0x121f => Some("SUTO S605C"),
+        0x1220 => Some("SUTO S606I"),
+        0x1221 => Some("SUTO S606C"),
+        DEVICE_TYPE_S330 => Some("SUTO S330"),
+        DEVICE_TYPE_S331 => Some("SUTO S331"),
+        0x1066 => Some("SUTO S551-P4"),
+        0x1067 => Some("SUTO S551-P6"),
+        DEVICE_TYPE_S403 | 403 => Some("SUTO S403"),
+        DEVICE_TYPE_S423 => Some("SUTO S423"),
+        DEVICE_TYPE_S403_V => Some("SUTO S403-V"),
+        DEVICE_TYPE_S423_V => Some("SUTO S423-V"),
+        DEVICE_TYPE_S461 => Some("SUTO S461"),
+        DEVICE_TYPE_S463 => Some("SUTO S463"),
+        _ => None,
+    }
 }
 
 // ---- Unit lookup table ----
@@ -695,6 +794,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_metadata_preserves_serial_and_firmware_and_rejects_bad_frames() {
+        let frame = super::super::protocol::pack_packet(
+            1, &[0x3e, 1, 0x65, 0x10, 205, 0x4e, 0x61, 0xbc, 0],
+        );
+        let device = parse_device_info(&frame).unwrap();
+        let info = device.system_info();
+        assert_eq!(info.device_id, Some(DEVICE_TYPE_S331));
+        assert_eq!(info.serial_number.as_deref(), Some("12345678"));
+        assert_eq!(info.firmware_version.as_deref(), Some("2.05"));
+        assert_eq!(info.device_name.as_deref(), Some("SUTO S331"));
+        assert!(device.uses_transformed_channel_settings());
+        assert!(parse_device_info(&frame[..11]).is_none());
+        for invalid_length in [0, 4, 12, 14] {
+            let mut invalid = frame.clone();
+            invalid[1] = invalid_length;
+            assert!(parse_device_info(&invalid).is_none());
+        }
+        let mut corrupt = frame;
+        corrupt[4] ^= 1;
+        assert!(parse_device_info(&corrupt).is_none());
+    }
+
+    #[test]
+    fn metadata_queries_are_sensor_only_with_display_default() {
+        for id in [DEVICE_TYPE_S330, DEVICE_TYPE_S331, DEVICE_TYPE_S600, DEVICE_TYPE_S120, 0x1069, 0x106f, 0, 0xabcd] {
+            let device = DeviceInfo { identification: id, ..Default::default() };
+            assert!(!device.uses_sensor_metadata_queries(None), "id={id:x}");
+        }
+        for id in [DEVICE_TYPE_S401, DEVICE_TYPE_S421, DEVICE_TYPE_S403, DEVICE_TYPE_S423,
+            DEVICE_TYPE_S461, DEVICE_TYPE_S463, DEVICE_TYPE_S453, 0x1218, 450, 451, 453] {
+            let device = DeviceInfo { identification: id, ..Default::default() };
+            assert!(device.uses_sensor_metadata_queries(None), "id={id:x}");
+        }
+        assert!(DeviceInfo::default().uses_sensor_metadata_queries(Some("S 421 - 35188554")));
+        assert!(!DeviceInfo { identification: DEVICE_TYPE_S331, ..Default::default() }
+            .uses_sensor_metadata_queries(Some("S401")));
+        assert!(!DeviceInfo { identification: DEVICE_TYPE_S120, ..Default::default() }
+            .uses_sensor_metadata_queries(Some("S401")));
+    }
+
+    #[test]
     fn test_is_standalone_flow_meter_classification() {
         // Standalone flow meters (by ID or USB product name hint)
         assert!(is_standalone_flow_meter(DEVICE_TYPE_S403, None));
@@ -702,6 +842,7 @@ mod tests {
         assert!(is_standalone_flow_meter(DEVICE_TYPE_S461, None));
         assert!(is_standalone_flow_meter(DEVICE_TYPE_S463, None));
         assert!(is_standalone_flow_meter(DEVICE_TYPE_S421, None));
+        assert!(is_standalone_flow_meter(DEVICE_TYPE_S453, None));
         assert!(is_standalone_flow_meter(421, None));
         assert!(is_standalone_flow_meter(0x1218, None)); // S418-DN32
         assert!(is_standalone_flow_meter(0x0000, Some("S403TCP")));

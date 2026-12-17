@@ -10,6 +10,18 @@ use std::time::{Duration, Instant};
 /// Inter-chunk quiet window used ONLY after at least 1 response byte has arrived
 /// and no complete frame boundary was detected yet.
 const INTER_CHUNK_IDLE_MS: u64 = 450;
+const MAX_POLL_SUCCESS_LOGS: u8 = 10;
+
+#[derive(Debug, Default)]
+pub struct PollCommandLogs {
+    successes: u8,
+}
+
+impl PollCommandLogs {
+    pub fn reset(&mut self) {
+        self.successes = 0;
+    }
+}
 
 pub struct BleCommandPacing {
     gap: Duration,
@@ -185,17 +197,20 @@ pub trait SutoTransport: Send + Sync {
     /// early via a fixed iteration counter), applies an inter-chunk idle cutoff only
     /// after bytes have started arriving, and fails fast on hard read/write errors.
     fn write_and_read(&mut self, packet: &[u8], timeout_ms: u32) -> Result<Vec<u8>, String> {
-        self.write_and_read_with_logging(packet, timeout_ms, true)
+        self.write_and_read_with_logging(packet, timeout_ms, true, None)
     }
 
     /// Variant of `write_and_read` that allows callers (such as background polling
-    /// after repeated consecutive failures) to suppress per-attempt COMM/COMMAND logs.
+    /// after repeated failures or successes) to suppress per-attempt COMM/COMMAND logs.
     fn write_and_read_with_logging(
         &mut self,
         packet: &[u8],
         timeout_ms: u32,
-        log_comm: bool,
+        log_errors: bool,
+        poll_logs: Option<&mut PollCommandLogs>,
     ) -> Result<Vec<u8>, String> {
+        let log_success = poll_logs.as_ref().is_none_or(|logs| logs.successes < MAX_POLL_SUCCESS_LOGS);
+        let log_comm = log_errors && log_success;
         let closely_spaced = if let Some(pacing) = self.ble_command_pacing() {
             let remaining = pacing.remaining_delay(Instant::now());
             if !remaining.is_zero() {
@@ -217,6 +232,13 @@ pub trait SutoTransport: Send + Sync {
         };
         command.error = command.error.or(response_error);
         command.status = if command.error.is_some() { CommandStatus::Failed } else { CommandStatus::Success };
+        if let Some(logs) = poll_logs {
+            if command.status == CommandStatus::Success {
+                logs.successes = (logs.successes + 1).min(MAX_POLL_SUCCESS_LOGS);
+            } else {
+                logs.reset();
+            }
+        }
         if command.status == CommandStatus::Success {
             outcome = CommandOutcome::ValidResponse;
             command.tx.clear();
@@ -226,7 +248,8 @@ pub trait SutoTransport: Send + Sync {
         if let Some(pacing) = self.ble_command_pacing() {
             pacing.finish(Instant::now(), closely_spaced, outcome);
         }
-        if log_comm || command.status == CommandStatus::Success {
+        let log_result = if command.status == CommandStatus::Failed { log_errors } else { log_success };
+        if log_result {
             log_command_event(&command);
         }
         result

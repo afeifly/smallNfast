@@ -6,13 +6,17 @@ import UserCalibrationDialog from './UserCalibrationDialog';
 import './OnlineView.css';
 
 import { resolveChannelResolution, formatChannelValue } from '../../util/resolution';
-import { resolveDeviceTypeName } from '../../util/platform';
+import { resolveDeviceTypeName, isMetadataOnlyDevice } from '../../util/platform';
 import { getBrandConfig } from '../../util/brand';
 import { subscribeLive, setViewDemand, pollOnce, pausePolling, resumePolling } from '../../util/liveDataSource';
 
+function hasNumericValue(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return false;
+  return Number.isFinite(Number(value));
+}
+
 function formatValue(val, resolution = 2) {
-  // SUTO invalid sentinels — exactly these two values
-  if (val === -8888 || val === -9999) {
+  if (!hasNumericValue(val) || Number(val) === -8888 || Number(val) === -9999) {
     return '--.-';
   }
   return formatChannelValue(val, resolution);
@@ -32,7 +36,7 @@ function calibrationDeviceInfo(sysInfo, deviceInfo) {
   const names = [sysInfo?.device_name, sysInfo?.model, deviceInfo?.device, deviceInfo?.name, deviceInfo?.device_description]
     .filter((name) => typeof name === 'string');
   return {
-    supported: [401, 421, 403, 423, 450, 451, 453, 0x1203, 0x1230, 0x1231, 0x1232, 0x1233, 0x1234, 0x1235].includes(id)
+    supported: [401, 421, 403, 423, 450, 451, 453, 0x1014, 0x1203, 0x1230, 0x1231, 0x1232, 0x1233, 0x1234, 0x1235].includes(id)
       || names.some((name) => /\bS\s?(?:401|421|403|423|450|451|453)(?!\d)/i.test(name)),
     vacuum: [0x1232, 0x1233, 0x1235].includes(id)
       || names.some((name) => /\bS\s?(?:403|423)[-\s]?V(?:\b|[-_])/i.test(name)),
@@ -80,8 +84,11 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
   const [showDeviceSettings, setShowDeviceSettings] = useState(false);
   const isMountedRef = useRef(true);
   const viewActiveRef = useRef(false);
+  const unavailableValuesRef = useRef(new Set());
 
   const deviceDisplayName = resolveDeviceTypeName(sysInfo, deviceInfo);
+  const hardwareId = sysInfo?.device_id ?? deviceInfo?.device_id ?? deviceInfo?.deviceId;
+  const metadataOnly = isMetadataOnlyDevice(hardwareId);
   const calibrationDevice = calibrationDeviceInfo(sysInfo, deviceInfo);
   const supportsDeviceSettings = calibrationDevice.supported;
   const isEthernet = deviceInfo?.transport === 'TCP' || deviceInfo?.transport === 'API' || TauriSutoAPI.getActiveTransport() === 'TCP' || TauriSutoAPI.getActiveTransport() === 'API' || Boolean(deviceInfo?.host);
@@ -97,21 +104,39 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
     };
   }, []);
 
+  useEffect(() => {
+    unavailableValuesRef.current.clear();
+  }, [deviceKey]);
+
   // Apply one live poll result to the view state. Shared with the Live
   // Recorder through util/liveDataSource, which owns the single poll loop.
   const applyLiveResult = useCallback((data) => {
     if (!isMountedRef.current) return;
     if (data && data.length) {
-      setChannels((prevChannels) => {
-        const valMap = new Map();
-        for (const d of data) {
-          const id = d.channel_id ?? d.id;
-          if (id !== undefined && id !== null) {
-            valMap.set(id, d);
-            valMap.set(String(id), d);
-            valMap.set(Number(id), d);
+      const valMap = new Map();
+      for (const d of data) {
+        const id = d.channel_id ?? d.id;
+        if (id !== undefined && id !== null) {
+          valMap.set(id, d);
+          valMap.set(String(id), d);
+          valMap.set(Number(id), d);
+          const value = d.current_value !== undefined ? d.current_value : d.value;
+          const key = String(id);
+          if (hasNumericValue(value)) {
+            unavailableValuesRef.current.delete(key);
+          } else if (!unavailableValuesRef.current.has(key)) {
+            unavailableValuesRef.current.add(key);
+            const raw = typeof value === 'string' ? JSON.stringify(value) : String(value);
+            TauriSutoAPI.logClientEvent('WARN', 'ONLINE_VAL',
+              `Device ${deviceKey}, channel ${id}: no usable numeric measurement; value=${raw}, status=${d.status ?? 'unknown'}. Showing --.-. Repeats are suppressed until a numeric reading returns.`
+            ).catch((error) => {
+              console.error('Failed to record measurement diagnostics:', error);
+              window.showAppNotification?.('Measurement diagnostics', error.message, 'error');
+            });
           }
         }
+      }
+      setChannels((prevChannels) => {
         const updated = prevChannels.map((ch) => {
           const chId = ch.channel_id ?? ch.id;
           const v = valMap.get(chId)
@@ -172,8 +197,8 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
     try {
       // Query channels, layout, and system info concurrently, awaiting all before rendering the device view
       const [chs, layout, fetchedSysInfo] = await Promise.all([
-        TauriSutoAPI.getChannels(),
-        TauriSutoAPI.getLayoutInfo ? TauriSutoAPI.getLayoutInfo() : Promise.resolve([]),
+        metadataOnly ? Promise.resolve([]) : TauriSutoAPI.getChannels(),
+        !metadataOnly && TauriSutoAPI.getLayoutInfo ? TauriSutoAPI.getLayoutInfo() : Promise.resolve([]),
         TauriSutoAPI.getSystemInfo ? TauriSutoAPI.getSystemInfo().catch((e) => {
           console.warn('[OnlineView] System info not available:', e);
           return null;
@@ -209,13 +234,13 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
         setLoadingInitial(false);
       }
     }
-  }, [deviceKey]);
+  }, [deviceKey, metadataOnly]);
 
   useEffect(() => {
     loadInitialData();
   }, [loadInitialData]);
 
-  const shouldPoll = isLive && !isPaused && !showDeviceSettings;
+  const shouldPoll = isLive && !isPaused && !showDeviceSettings && !metadataOnly;
 
   useEffect(() => {
     if (!showDeviceSettings) return;
@@ -335,10 +360,12 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
   }
 
   const isTimedOut = isLive && channels.length > 0 && channels.every((ch) => ch.status === 'timeout');
-  const statusBadgeClass = !isLive
+  const statusBadgeClass = metadataOnly || !isLive
     ? 'status-badge-paused'
     : (isTimedOut ? 'status-badge-timeout' : 'status-badge-live');
-  const statusBadgeLabel = !isLive
+  const statusBadgeLabel = metadataOnly
+    ? (intl.get('ONLINE_METADATA_ONLY') || 'METADATA ONLY')
+    : !isLive
     ? (intl.get('ONLINE_PAUSED') || 'PAUSED')
     : (isTimedOut
       ? (intl.get('ONLINE_TIMEOUT') || 'TIMEOUT')
@@ -358,11 +385,16 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
             <h2 className="device-title">
               {deviceDisplayName}
               <span className={`online-status-badge ${statusBadgeClass}`}>
-                <span className="status-pulse-dot" />
+                {!metadataOnly && <span className="status-pulse-dot" />}
                 {statusBadgeLabel}
               </span>
             </h2>
             <div className="device-meta-row">
+              {metadataOnly && (
+                <span className="device-meta-item">
+                  ID: <strong>{`0x${Number(hardwareId).toString(16).toUpperCase().padStart(4, '0')}`}</strong>
+                </span>
+              )}
               {ethernetIp && (
                 <span className="device-meta-item">
                   IP: <strong>{ethernetIp}</strong>
@@ -399,9 +431,11 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
 
         {/* Action Controls */}
         <div className="online-controls">
-          <button className="online-btn" onClick={toggleLive}>
-            {isLive ? (intl.get('ONLINE_PAUSE_POLLING') || 'Pause Polling') : (intl.get('ONLINE_RESUME_POLLING') || 'Resume Polling')}
-          </button>
+          {!metadataOnly && (
+            <button className="online-btn" onClick={toggleLive}>
+              {isLive ? (intl.get('ONLINE_PAUSE_POLLING') || 'Pause Polling') : (intl.get('ONLINE_RESUME_POLLING') || 'Resume Polling')}
+            </button>
+          )}
           {onDisconnect && (
             <button className="online-btn" onClick={onDisconnect} style={{ color: '#ef4444' }}>
               {intl.get('ONLINE_DISCONNECT') || 'Disconnect'}
@@ -417,7 +451,7 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
       )}
 
       {/* Grid of Sensor Telemetry Cards */}
-      <div className="suto-devices-grid">
+      {!metadataOnly && <div className="suto-devices-grid">
         {sensorCards.map((sensor) => (
           <div key={sensor.key} className="suto-device-card">
             {/* Sensor Header Bar */}
@@ -446,7 +480,7 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
             {/* Channels List */}
             <div className="suto-channel-list">
               {sensor.channels.map((ch) => {
-                const isBlank = ch.current_value === null || ch.current_value === undefined;
+                const isBlank = !hasNumericValue(ch.current_value);
                 const defaultChLabel = intl.get('ONLINE_CHANNEL_NUM', { id: ch.channel_id }) || `Channel ${ch.channel_id}`;
                 return (
                   <div key={ch.channel_id} className="suto-channel-row">
@@ -477,7 +511,7 @@ export default function OnlineView({ onDisconnect, deviceInfo, isPaused = false 
             </div>
           </div>
         ))}
-      </div>
+      </div>}
 
       {/* Embedded Diagnostic Log Modal */}
       <DebugLogModal isOpen={showLogs} onClose={() => setShowLogs(false)} />

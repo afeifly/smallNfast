@@ -55,6 +55,11 @@ export const getRuntimePlatform = () => {
 };
 
 export const SUTO_MODEL_TYPES = {
+  403: 'S403',
+  0x1014: 'S453',
+  450: 'S450',
+  451: 'S451',
+  453: 'S453',
   0x1049: 'S132',
   0x104b: 'S120',
   0x1052: 'DS320',
@@ -123,6 +128,12 @@ export const SUTO_MODEL_TYPES = {
   0x0005: 'DS 300',
   0x0006: 'DS 300',
 };
+
+export const METADATA_ONLY_DEVICE_IDS = [450, 451, 453, 0x1014];
+
+export function isMetadataOnlyDevice(deviceId) {
+  return METADATA_ONLY_DEVICE_IDS.includes(Number(deviceId));
+}
 
 export const S332_MODEL_IDS = {
   0x1088: 'S332+A3001',

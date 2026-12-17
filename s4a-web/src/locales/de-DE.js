@@ -426,6 +426,7 @@ export default {
   "ONLINE_SENSOR_NUM": "Sensor {num}",
   "ONLINE_LIVE": "LIVE",
   "ONLINE_PAUSED": "PAUSIERT",
+  "ONLINE_METADATA_ONLY": "NUR METADATEN",
   "ONLINE_TIMEOUT": "ZEITÜBERSCHREITUNG",
   "ONLINE_LAST_UPDATED": "Zuletzt aktualisiert:",
   "ONLINE_PAUSE_POLLING": "Abfrage pausieren",

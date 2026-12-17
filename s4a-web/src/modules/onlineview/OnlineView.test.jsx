@@ -21,7 +21,7 @@ describe('OnlineView Component', () => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
-      device_id: 0x1230, serial_number: '12345678',
+      device_id: 0x1231, serial_number: '12345678',
     });
     const measurement = vi.spyOn(TauriSutoAPI, 'getMeasurementData').mockResolvedValue([]);
     vi.spyOn(calibration, 'loadUserCalibration').mockReturnValue(new Promise(() => {}));
@@ -44,6 +44,28 @@ describe('OnlineView Component', () => {
     expect(screen.getByRole('button', { name: paused ? 'Resume Polling' : 'Pause Polling' })).toBeInTheDocument();
   });
 
+  it.each([450, 451, 453, 0x1014])('shows only metadata without channel or polling demand for device ID %i', async (id) => {
+    const name = id === 0x1014 ? 'S453' : `S${id}`;
+    const channels = vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([]);
+    const layout = vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
+    const measurement = vi.spyOn(TauriSutoAPI, 'getMeasurementData').mockResolvedValue([]);
+    vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
+      device_id: id, device_name: name, serial_number: '12345678', firmware_version: '2.05',
+    });
+    const { container } = render(<OnlineView deviceInfo={{ transport: 'BLE', device_id: id }} />);
+    expect(await screen.findByText('METADATA ONLY')).toBeInTheDocument();
+    expect(screen.getByText(name)).toBeInTheDocument();
+    expect(screen.getByText(`0x${id.toString(16).toUpperCase().padStart(4, '0')}`)).toBeInTheDocument();
+    expect(screen.getByText('12345678')).toBeInTheDocument();
+    expect(screen.getByText('2.05')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Polling/ })).toBeNull();
+    expect(container.querySelector('.suto-devices-grid')).toBeNull();
+    expect(channels).not.toHaveBeenCalled();
+    expect(layout).not.toHaveBeenCalled();
+    expect(measurement).not.toHaveBeenCalled();
+    expect(liveDataSource.isPolling()).toBe(false);
+  });
+
   it('displays clean loading state initially without showing premature device panel or fallback names', async () => {
     let resolveChannels;
     let resolveSysInfo;
@@ -62,8 +84,8 @@ describe('OnlineView Component', () => {
     const onDisconnect = vi.fn();
     const deviceInfo = {
       transport: 'BLE',
-      device: 'S403-12345678',
-      name: 'S403-12345678',
+      device: 'S423-12345678',
+      name: 'S423-12345678',
       deviceId: 2, // Would previously trigger SUTO_MODEL_TYPES[2] -> 'FA 300'
     };
 
@@ -85,8 +107,8 @@ describe('OnlineView Component', () => {
       { channel_id: 1, channel_name: 'Flow', current_value: 12.5, unit: 'm³/h' }
     ]);
     resolveSysInfo({
-      device_id: 0x1230,
-      device_name: 'S403',
+      device_id: 0x1231,
+      device_name: 'S423',
       serial_number: '12345678',
       firmware_version: 'v1.2',
     });
@@ -97,7 +119,7 @@ describe('OnlineView Component', () => {
       expect(container.querySelector('.online-top-panel')).not.toBeNull();
     });
 
-    expect(screen.getByText('S403')).toBeDefined();
+    expect(screen.getByText('S423')).toBeDefined();
     expect(screen.queryByText('FA 300')).toBeNull();
     expect(screen.getByText('Flow')).toBeDefined();
     expect(screen.getByText('12.5')).toBeDefined();
@@ -113,6 +135,7 @@ describe('OnlineView Component', () => {
     ['S401 name', { device_name: 'S401' }],
     ['S401 model number', { device_id: 401 }],
     ['S421 hardware ID', { device_id: 0x1203 }],
+    ['S453 hardware ID', { device_id: 0x1014 }],
     ['S421 hexadecimal hardware ID', { device_id: '0x1203' }],
     ['S421 unprefixed hardware ID', { device_id: '1203' }],
     ['S421 decimal hardware ID', { device_id: '4611' }],
@@ -171,14 +194,14 @@ describe('OnlineView Component', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('displays --.- and TIMEOUT badge on poll timeout and restores live value on recovery', async () => {
+  it.each([0x1230, 0x1231])('displays TIMEOUT and restores live values for normal sensor ID %i', async (id) => {
     vi.spyOn(TauriSutoAPI, 'getChannels').mockResolvedValue([
       { channel_id: 1, channel_name: 'Flow', current_value: 12.5, unit: 'm³/h', resolution: 1 },
     ]);
     vi.spyOn(TauriSutoAPI, 'getLayoutInfo').mockResolvedValue([]);
     vi.spyOn(TauriSutoAPI, 'getSystemInfo').mockResolvedValue({
-      device_id: 0x1230,
-      device_name: 'S403',
+      device_id: id,
+      device_name: id === 0x1230 ? 'S403' : 'S423',
       serial_number: '12345678',
     });
 

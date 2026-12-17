@@ -16,6 +16,7 @@ import { listen } from '@tauri-apps/api/event';
 import BleSutoAPI from './BleSutoAPI';
 import ApiDevice from './device/ApiDevice';
 import { resolveChannelResolution } from '../util/resolution';
+import { formatLogTimestamp } from './commandLog';
 import {
   modbusData2Double,
   MODBUS_DATA_TYPES,
@@ -2233,7 +2234,7 @@ export const TauriSutoAPI = {
       window._mockSutoLogs = window._mockSutoLogs || [];
       window._mockSutoLogs.push({
         id: Math.max(Date.now(), (window._mockSutoLogs.at(-1)?.id || 0) + 1),
-        timestamp: new Date().toISOString(),
+        timestamp: formatLogTimestamp(),
         level,
         tag,
         message,

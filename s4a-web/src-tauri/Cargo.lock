@@ -3164,6 +3164,7 @@ name = "s4a-app"
 version = "0.1.0"
 dependencies = [
  "btleplug",
+ "chrono",
  "futures",
  "jni 0.22.4",
  "log",

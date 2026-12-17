@@ -65,6 +65,7 @@ const TIMEOUT_SENTINEL_VALUE: f64 = -9999.0;
 #[derive(Debug, Default)]
 pub struct PollHealthState {
     pub consecutive_errors: u32,
+    value_command_logs: transport::PollCommandLogs,
     pub last_reconnect_attempt: Option<std::time::Instant>,
 }
 
@@ -135,6 +136,7 @@ pub struct TcpDeviceSession {
     pub port: u16,
     pub transport: Box<dyn SutoTransport>,
     pub dev_addr: u8,
+    pub device_info: Option<DeviceInfo>,
     pub channels: Vec<ChannelInfo>,
     pub serial_number: Option<String>,
     pub device_name: Option<String>,
@@ -288,24 +290,28 @@ pub async fn suto_connect_tcp(
 
     let parsed_info = parse_device_info(&reply);
 
-    // Query system info directly on this device socket (serial number and device name)
-    let mut sn = None;
-    let mut dev_name = None;
-    let cmd_sn = [CTY_SYS_INFO, SUB_NONE, ACT_GET_SERIAL_NUMBER];
-    if let Ok(sn_raw) = tcp.write_and_read(&pack_packet(active_addr, &cmd_sn), 1500) {
-        if let Ok(deframed) = deframe_multi_frame(&sn_raw) {
-            if deframed.len() >= 4 {
-                let n = u32::from_le_bytes([deframed[0], deframed[1], deframed[2], deframed[3]]);
-                sn = Some(n.to_string());
+    let discovery_info = parsed_info.map(|device| device.system_info()).unwrap_or_default();
+    let mut sn = discovery_info.serial_number;
+    let mut dev_name = discovery_info.device_name;
+    if parsed_info.unwrap_or_default().uses_sensor_metadata_queries(tcp.device_hint().as_deref()) {
+        let cmd_sn = [CTY_SYS_INFO, SUB_NONE, ACT_GET_SERIAL_NUMBER];
+        if let Ok(sn_raw) = tcp.write_and_read(&pack_packet(active_addr, &cmd_sn), 1500) {
+            if let Ok(deframed) = deframe_multi_frame(&sn_raw) {
+                if deframed.len() >= 4 {
+                    let n = u32::from_le_bytes([deframed[0], deframed[1], deframed[2], deframed[3]]);
+                    sn = Some(n.to_string());
+                }
             }
         }
-    }
-    let cmd_name = [CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_NAME];
-    if let Ok(name_raw) = tcp.write_and_read(&pack_packet(active_addr, &cmd_name), 1500) {
-        if let Ok(deframed) = deframe_multi_frame(&name_raw) {
-            let n = String::from_utf8_lossy(&deframed).trim().to_string();
-            if !n.is_empty() {
-                dev_name = Some(n);
+        if !parsed_info.is_some_and(|device| matches!(device.identification, DEVICE_TYPE_S461 | DEVICE_TYPE_S463 | 461 | 463)) {
+            let cmd_name = [CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_NAME];
+            if let Ok(name_raw) = tcp.write_and_read(&pack_packet(active_addr, &cmd_name), 1500) {
+                if let Ok(deframed) = deframe_multi_frame(&name_raw) {
+                    let n = String::from_utf8_lossy(&deframed).trim().to_string();
+                    if !n.is_empty() {
+                        dev_name = Some(n);
+                    }
+                }
             }
         }
     }
@@ -336,6 +342,7 @@ pub async fn suto_connect_tcp(
                 port,
                 transport: Box::new(tcp),
                 dev_addr: active_addr,
+                device_info: parsed_info,
                 channels: chs.clone(),
                 serial_number: sn,
                 device_name: dev_name,
@@ -395,23 +402,15 @@ pub async fn suto_connect_ble(
     .map_err(|e| format!("BLE connect task error: {}", e))??;
     let dev_name = ble.device_name().to_string();
 
-    // SUTO BLE sensors operate on Address 1 by default; query discovery with 'A'
-    log_event("INFO", "SUTO_DISC", "Sending Address 1 Discovery Query over BLE...", None);
-    let disc_pkt1 = pack_packet(1, &[CMD_DISCOVERY_ASCII]);
-    let mut reply = ble.write_and_read(&disc_pkt1, 2000).unwrap_or_default();
-
-    let mut active_addr = 1;
-    if reply.is_empty() {
-        log_event("INFO", "SUTO_DISC", "Address 1 query empty, falling back to Address 0 broadcast...", None);
-        let disc_pkt0 = pack_packet(0, &[CMD_DISCOVERY_ASCII]);
-        if let Ok(r0) = ble.write_and_read(&disc_pkt0, 2000) {
-            reply = r0;
+    let (active_addr, identified) = match identify_ble_device(&mut ble) {
+        Ok(result) => result,
+        Err(error) => {
+            if let Err(close_error) = ble.close() {
+                log_event("WARN", "SUTO_DISC", &format!("Failed to close unidentified BLE connection: {}", close_error), None);
+            }
+            return Err(error);
         }
-    }
-
-    if !reply.is_empty() && reply[0] != 0 {
-        active_addr = reply[0];
-    }
+    };
 
     log_event(
         "INFO",
@@ -420,7 +419,7 @@ pub async fn suto_connect_ble(
         None,
     );
 
-    let parsed_info = parse_device_info(&reply);
+    let parsed_info = Some(identified);
 
     {
         let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
@@ -440,6 +439,71 @@ pub async fn suto_connect_ble(
     }
 
     Ok(active_addr)
+}
+
+fn identify_ble_device(transport: &mut dyn SutoTransport) -> Result<(u8, DeviceInfo), String> {
+    let id_result = transport
+        .write_and_read(&pack_packet(1, &[CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_ID]), 1500)
+        .and_then(|raw| deframe_multi_frame(&raw))
+        .and_then(|payload| {
+            if payload.len() < 2 {
+                return Err("Incomplete GET_DEVICE_ID response".into());
+            }
+            Ok(DeviceInfo {
+                identification: u16::from_le_bytes([payload[0], payload[1]]),
+                identification_only: true,
+                ..Default::default()
+            })
+        });
+    let device = id_result.map_err(|error| {
+        log_event("ERROR", "SUTO_DISC", &format!("GET_DEVICE_ID failed: {}", error), None);
+        error
+    })?;
+    if !is_display_device(device.identification) {
+        return Ok((1, device));
+    }
+
+    for addr in [1, 0] {
+        match transport.write_and_read(&pack_packet(addr, &[CMD_DISCOVERY_ASCII]), 2000)
+            .and_then(|raw| {
+                let info = parse_device_info(&raw).ok_or("Invalid device discovery response")?;
+                Ok((if raw[0] == 0 { 1 } else { raw[0] }, info))
+            })
+        {
+            Ok(result) => return Ok(result),
+            Err(error) => {
+                log_event("WARN", "SUTO_DISC", &format!("Discovery at address {} failed: {}", addr, error), None);
+                if addr == 0 || is_transport_write_error(&error) {
+                    return Err(error);
+                }
+                transport.drain_rx();
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn channel_scan_limit(
+    transport: &mut dyn SutoTransport,
+    addr: u8,
+    dev_info: Option<DeviceInfo>,
+) -> Result<usize, String> {
+    if !dev_info.is_some_and(|device| is_display_device(device.identification)) {
+        return Ok(10);
+    }
+    match transport.write_and_read(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500)
+        .and_then(|raw| deframe_multi_frame(&raw))
+        .and_then(|payload| payload.first().copied().filter(|count| *count > 0)
+            .ok_or_else(|| "Invalid max channel count".to_string()))
+    {
+        Ok(count) => Ok((count as usize).min(100)),
+        Err(error) if is_transport_write_error(&error) => Err(error),
+        Err(error) => {
+            log_event("WARN", "SUTO_CH", &format!("Max channel query failed; scanning display channels 1..32: {}", error), None);
+            transport.drain_rx();
+            Ok(32)
+        }
+    }
 }
 
 #[tauri::command]
@@ -472,6 +536,23 @@ pub async fn suto_disconnect(state: State<'_, SutoState>) -> Result<(), String> 
 pub async fn suto_get_channels(
     state: State<'_, SutoState>,
 ) -> Result<Vec<ChannelInfo>, String> {
+    read_device_channels(&state)
+}
+
+fn read_device_channels(state: &SutoState) -> Result<Vec<ChannelInfo>, String> {
+    let dev_info = { *state.device_info.lock().map_err(|e| e.to_string())? };
+    if dev_info.is_some_and(|device| is_metadata_only_device(device.identification)) {
+        state.cached_channels.lock().map_err(|e| e.to_string())?.clear();
+        *state.last_values_cache.lock().map_err(|e| e.to_string())? = None;
+        let mut tcp_devices = state.tcp_devices.lock().map_err(|e| e.to_string())?;
+        for device in tcp_devices.values_mut() {
+            if device.device_info.is_some_and(|info| is_metadata_only_device(info.identification)) {
+                device.channels.clear();
+            }
+        }
+        log_event("INFO", "SUTO_CH", "Metadata-only device; skipping channel discovery", None);
+        return Ok(Vec::new());
+    }
     let addr = { *state.dev_addr.lock().map_err(|e| e.to_string())? };
     log_event("INFO", "SUTO_CH", &format!("Querying channels for device address {}", addr), None);
 
@@ -479,12 +560,8 @@ pub async fn suto_get_channels(
     // record, skipping empty slots (logical channel 0 / 0xFF) instead of
     // stopping at the first gap. Ethernet uses a smaller batch (5).
     const BATCH: usize = 5;
-    // Upper bound of the scan (CSLib scans up to DS310_MAX_CHANNEL_PER_DEVICE);
-    // capped to the range SUTO devices actually expose.
-    const MAX_SCAN: usize = 100;
 
     let (channels, scanned_to, use_transf) = {
-        let dev_info = { *state.device_info.lock().unwrap_or_else(|p| p.into_inner()) };
         let use_transf = dev_info.map(|d| d.uses_transformed_channel_settings()).unwrap_or(false);
         let prefix = if use_transf {
             CMD_GET_CH_SETTING_TRANSF_PREFIX
@@ -509,33 +586,8 @@ pub async fn suto_get_channels(
         let mut t_lock = state.transport.lock().map_err(|e| e.to_string())?;
         let transport = t_lock.as_mut().ok_or("Device not connected")?;
 
-        // 1. Max channel count (`[01 FF 23]`).
-        //    Determine safe fallback based on device model:
-        //    - Multi-slave hubs / display loggers (is_hub_device): up to 32/64 channels.
-        //    - Standalone sensors (S418, S461, S401, S415, S450, S505, S520, etc.) typically only have 2-6 channels: default max 16.
-        let is_hub = dev_info.as_ref().map_or(false, |d| is_hub_device(d.identification));
-        let default_scan_limit = if is_hub { 32 } else { 16 };
-
-        let max_count = match transport.write_and_read(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500) {
-            Ok(reply) => match deframe_multi_frame(&reply) {
-                Ok(p) if p.first().is_some_and(|c| *c > 0) => (p[0] as usize).min(MAX_SCAN),
-                _ => default_scan_limit,
-            },
-            Err(e) if is_transport_write_error(&e) => {
-                log_event(
-                    "WARN",
-                    "SUTO_CH",
-                    &format!("Aborting channel scan due to transport write error: {}", e),
-                    None,
-                );
-                return Err(e);
-            }
-            Err(_) => {
-                transport.drain_rx();
-                default_scan_limit
-            }
-        };
-        let mut max_count = max_count.clamp(1, MAX_SCAN);
+        let is_hub = dev_info.is_some_and(|device| is_display_device(device.identification));
+        let max_count = channel_scan_limit(transport.as_mut(), addr, dev_info)?;
         log_event("INFO", "SUTO_CH", &format!("Reported/effective max channel count: {} (is_hub={})", max_count, is_hub), None);
 
         // 2. Scan channels in batches, collecting valid descriptors keyed by id.
@@ -601,19 +653,8 @@ pub async fn suto_get_channels(
                     }
                     transport.drain_rx();
 
-                    // On standalone sensors, if batch=5 times out at start=1, probe channel count
-                    // and try a single-channel fallback (`cnt=1`) instead of slamming batches 6/11/16.
+                    // Some sensors only accept single-channel requests.
                     if !is_hub && start == 1 && batch_size > 1 {
-                        if let Ok(cnt_reply) = transport.write_and_read(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500) {
-                            if let Ok(deframed) = deframe_multi_frame(&cnt_reply) {
-                                if let Some(&c) = deframed.first() {
-                                    if c > 0 && (c as usize) < max_count {
-                                        max_count = c as usize;
-                                        log_event("INFO", "SUTO_CH", &format!("Fallback CMD_GET_CH_COUNT reported {} channels", max_count), None);
-                                    }
-                                }
-                            }
-                        }
                         let mut single_cmd = Vec::from(prefix);
                         single_cmd.push(1);
                         single_cmd.push(1);
@@ -718,12 +759,17 @@ fn poll_device_channels_values(
     transport: &mut Box<dyn SutoTransport>,
     addr: u8,
     channels: &[ChannelInfo],
+    dev_info: Option<DeviceInfo>,
     health: &mut PollHealthState,
 ) -> Vec<MeasurementValue> {
+    if dev_info.is_some_and(|device| is_metadata_only_device(device.identification)) {
+        return Vec::new();
+    }
     let should_log = health.should_log_error();
 
     // If transport was dropped on a previous hard error, attempt periodic auto-reconnect.
     if !transport.is_open() {
+        health.value_command_logs.reset();
         if transport.supports_reconnect() && health.can_attempt_reconnect() {
             health.last_reconnect_attempt = Some(std::time::Instant::now());
             if let Err(e) = transport.reconnect(should_log) {
@@ -739,8 +785,9 @@ fn poll_device_channels_values(
     }
 
     let mut detected_count = 0u8;
-    if channels.is_empty() {
-        match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500, should_log) {
+    let is_sensor = !dev_info.is_some_and(|device| is_display_device(device.identification));
+    if channels.is_empty() && !is_sensor {
+        match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_CH_COUNT), 1500, should_log, None) {
             Ok(reply) => {
                 if let Ok(deframed) = deframe_multi_frame(&reply) {
                     if let Some(c) = deframed.first() {
@@ -757,7 +804,7 @@ fn poll_device_channels_values(
             Err(_) => {}
         }
         if detected_count == 0 {
-            match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500, should_log) {
+            match transport.write_and_read_with_logging(&pack_packet(addr, &CMD_GET_MAX_CHANNELS), 1500, should_log, None) {
                 Ok(reply) => {
                     if let Ok(deframed) = deframe_multi_frame(&reply) {
                         if let Some(c) = deframed.first() {
@@ -777,7 +824,7 @@ fn poll_device_channels_values(
     }
 
     let ranges: Vec<(u8, u8)> = if channels.is_empty() {
-        let count = if detected_count > 0 { detected_count } else { 16u8 };
+        let count = if is_sensor { 10 } else if detected_count > 0 { detected_count } else { 16u8 };
         vec![(1u8, count)]
     } else {
         let mut list: Vec<(u8, u8)> = Vec::new();
@@ -827,7 +874,10 @@ fn poll_device_channels_values(
             get_val_cmd.push(count);
 
             let pkt = pack_packet(addr, &get_val_cmd);
-            match transport.write_and_read_with_logging(&pkt, 2500, should_log) {
+            match transport.write_and_read_with_logging(
+                &pkt, 2500, should_log,
+                Some(&mut health.value_command_logs),
+            ) {
                 Ok(reply) => {
                     if let Ok(deframed) = deframe_multi_frame(&reply) {
                         let mut chunk = parse_measurement_values(&deframed, &ordered);
@@ -901,6 +951,19 @@ fn poll_device_channels_values(
 }
 
 pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementValue>, String> {
+    let metadata_only = {
+        let devices = state.tcp_devices.lock().unwrap_or_else(|p| p.into_inner());
+        if devices.is_empty() {
+            state.device_info.lock().unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|device| is_metadata_only_device(device.identification))
+        } else {
+            devices.values().all(|device| device.device_info
+                .is_some_and(|info| is_metadata_only_device(info.identification)))
+        }
+    };
+    if metadata_only {
+        return Ok(Vec::new());
+    }
     // 0. Check 400ms shared cache so concurrent desktop + LAN web clients don't overload USB/RS485 bus
     {
         let cache = state.last_values_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -925,6 +988,7 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
                 &mut dev.transport,
                 dev.dev_addr,
                 &dev.channels,
+                dev.device_info,
                 &mut dev.poll_health,
             );
             let dev_id_str = dev.serial_number.as_ref()
@@ -958,14 +1022,14 @@ pub fn poll_native_values_blocking(state: &SutoState) -> Result<Vec<MeasurementV
         (addr, chans)
     };
 
+    let dev_info = { *state.device_info.lock().unwrap_or_else(|p| p.into_inner()) };
     let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
     let transport = t_lock.as_mut().ok_or("Device not connected")?;
     let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
-    let mut all_values = poll_device_channels_values(transport, addr, &channels, &mut health_lock);
+    let mut all_values = poll_device_channels_values(transport, addr, &channels, dev_info, &mut health_lock);
     let log_debug = health_lock.should_log_error();
     drop(health_lock);
 
-    let dev_info = { state.device_info.lock().unwrap_or_else(|p| p.into_inner()).clone() };
     let sys_info = { state.system_info.lock().unwrap_or_else(|p| p.into_inner()).clone() };
     for v in all_values.iter_mut() {
         if v.serial_number.is_none() {
@@ -1016,38 +1080,73 @@ pub async fn suto_get_system_info(
     state: State<'_, SutoState>,
 ) -> Result<SystemInfo, String> {
     let addr = { *state.dev_addr.lock().unwrap_or_else(|p| p.into_inner()) };
-    let mut info = SystemInfo::default();
-
-    // Helper closure to send command
-    let send_sys_cmd = |act: u8| -> Result<Vec<u8>, String> {
+    let dev_info = { *state.device_info.lock().unwrap_or_else(|p| p.into_inner()) };
+    let info = {
         let mut t_lock = state.transport.lock().unwrap_or_else(|p| p.into_inner());
         let transport = t_lock.as_mut().ok_or("Device not connected")?;
+        read_system_info(transport.as_mut(), addr, dev_info)
+    };
+    *state.system_info.lock().unwrap_or_else(|p| p.into_inner()) = Some(info.clone());
+    Ok(info)
+}
+
+fn read_system_info(
+    transport: &mut dyn SutoTransport,
+    addr: u8,
+    dev_info: Option<DeviceInfo>,
+) -> SystemInfo {
+    let mut info = dev_info.map(|device| device.system_info()).unwrap_or_default();
+    if dev_info.is_none() || dev_info.is_some_and(|device| is_display_device(device.identification)) {
+        log_event(
+            if dev_info.is_some() { "INFO" } else { "WARN" },
+            "SUTO_DISC",
+            if dev_info.is_some() {
+                "Using display-style discovery metadata; skipping sensor system-info queries"
+            } else {
+                "Device identity unavailable; skipping system-info queries"
+            },
+            None,
+        );
+        return info;
+    }
+
+    let mut send_sys_cmd = |act: u8| -> Result<Vec<u8>, String> {
         let cmd = [CTY_SYS_INFO, SUB_NONE, act];
         let pkt = pack_packet(addr, &cmd);
         let raw = transport.write_and_read(&pkt, 1000)?;
         deframe_multi_frame(&raw)
     };
 
-    // Serial number - if this fails/times out, device probably doesn't support CTY_SYS_INFO, so skip the rest
-    if let Ok(res) = send_sys_cmd(ACT_GET_SERIAL_NUMBER) {
+    let serial = send_sys_cmd(ACT_GET_SERIAL_NUMBER);
+    let continue_queries = serial.is_ok()
+        || dev_info.is_some_and(|device| is_metadata_only_device(device.identification));
+    if let Ok(res) = serial {
         if res.len() >= 4 {
             let sn = u32::from_le_bytes([res[0], res[1], res[2], res[3]]);
             info.serial_number = Some(sn.to_string());
         }
+    }
 
-        // Device ID
-        if let Ok(res) = send_sys_cmd(ACT_GET_DEVICE_ID) {
-            if res.len() >= 2 {
-                info.device_id = Some(u16::from_le_bytes([res[0], res[1]]));
+    if continue_queries {
+        if !dev_info.is_some_and(|device| device.identification_only) {
+            if let Ok(res) = send_sys_cmd(ACT_GET_DEVICE_ID) {
+                if res.len() >= 2 {
+                    info.device_id = Some(u16::from_le_bytes([res[0], res[1]]));
+                }
             }
         }
 
         // Firmware version
         if let Ok(res) = send_sys_cmd(ACT_GET_FIRMWARE_VERSION) {
-            let ver = String::from_utf8_lossy(&res).trim().to_string();
-            if !ver.is_empty() {
-                info.firmware_version = Some(ver);
+            match parse_sensor_firmware(&res) {
+                Ok(version) => info.firmware_version = Some(version),
+                Err(error) => log_event("WARN", "SUTO_DISC", &format!("Could not decode sensor firmware: {}", error), None),
             }
+        }
+
+        if dev_info.is_some_and(|device| !device.uses_sensor_metadata_queries(None)
+            || matches!(device.identification, DEVICE_TYPE_S461 | DEVICE_TYPE_S463 | 461 | 463)) {
+            return info;
         }
 
         // Device Name
@@ -1059,54 +1158,23 @@ pub async fn suto_get_system_info(
         }
 
         // Calibration date
-        if let Ok(res) = send_sys_cmd(ACT_GET_CALI_DATE) {
-            let cali = String::from_utf8_lossy(&res).trim().to_string();
-            if !cali.is_empty() {
-                info.calibration_date = Some(cali);
+        if !dev_info.is_some_and(|device| is_metadata_only_device(device.identification)) {
+            if let Ok(res) = send_sys_cmd(ACT_GET_CALI_DATE) {
+                let cali = String::from_utf8_lossy(&res).trim().to_string();
+                if !cali.is_empty() {
+                    info.calibration_date = Some(cali);
+                }
             }
         }
     }
 
-    // Fallback to discovery identification and model name if device_id or device_name was not populated
-    let dev_info = { *state.device_info.lock().unwrap_or_else(|p| p.into_inner()) };
-    if let Some(d) = dev_info {
-        if info.device_id.is_none() {
-            info.device_id = Some(d.identification);
-        }
-    }
     if info.device_name.is_none() {
         if let Some(id) = info.device_id {
-            match id {
-                0x1068 => info.device_name = Some("SUTO S600".to_string()),
-                0x1069 => info.device_name = Some("SUTO S600-1".to_string()),
-                0x106f => info.device_name = Some("SUTO S600-AC".to_string()),
-                0x1049 => info.device_name = Some("SUTO S132".to_string()),
-                DEVICE_TYPE_S421 => info.device_name = Some("SUTO S421".to_string()),
-                0x121e => info.device_name = Some("SUTO S605I".to_string()),
-                0x121f => info.device_name = Some("SUTO S605C".to_string()),
-                0x1220 => info.device_name = Some("SUTO S606I".to_string()),
-                0x1221 => info.device_name = Some("SUTO S606C".to_string()),
-                0x1064 => info.device_name = Some("SUTO S330".to_string()),
-                0x1065 => info.device_name = Some("SUTO S331".to_string()),
-                0x1066 => info.device_name = Some("SUTO S551-P4".to_string()),
-                0x1067 => info.device_name = Some("SUTO S551-P6".to_string()),
-                DEVICE_TYPE_S403 => info.device_name = Some("SUTO S403".to_string()),
-                DEVICE_TYPE_S423 => info.device_name = Some("SUTO S423".to_string()),
-                DEVICE_TYPE_S403_V => info.device_name = Some("SUTO S403-V".to_string()),
-                DEVICE_TYPE_S423_V => info.device_name = Some("SUTO S423-V".to_string()),
-                DEVICE_TYPE_S461 => info.device_name = Some("SUTO S461".to_string()),
-                DEVICE_TYPE_S463 => info.device_name = Some("SUTO S463".to_string()),
-                _ => {}
-            }
+            info.device_name = device_model_name(id).map(str::to_string);
         }
     }
 
-    {
-        let mut sys_lock = state.system_info.lock().unwrap_or_else(|p| p.into_inner());
-        *sys_lock = Some(info.clone());
-    }
-
-    Ok(info)
+    info
 }
 
 #[tauri::command]
@@ -3223,9 +3291,356 @@ pub async fn suto_generate_600_report(
 }
 
 #[cfg(test)]
+mod system_info_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MetadataTransport {
+        requests: Vec<Vec<u8>>,
+        reject: bool,
+        replies: std::collections::VecDeque<Result<Vec<u8>, String>>,
+    }
+
+    impl SutoTransport for MetadataTransport {
+        fn is_open(&self) -> bool { true }
+        fn write(&mut self, _: &[u8], _: u32) -> Result<usize, String> {
+            panic!("test uses transaction override")
+        }
+        fn read(&mut self, _: usize, _: u32) -> Result<Vec<u8>, String> {
+            panic!("test uses transaction override")
+        }
+        fn close(&mut self) -> Result<(), String> { Ok(()) }
+        fn drain_rx(&mut self) {}
+        fn write_and_read(&mut self, packet: &[u8], _: u32) -> Result<Vec<u8>, String> {
+            self.requests.push(packet[2..packet.len() - 2].to_vec());
+            if let Some(reply) = self.replies.pop_front() {
+                return reply;
+            }
+            if self.reject { return Err("unsupported".into()); }
+            let data = match packet[4] {
+                ACT_GET_SERIAL_NUMBER => 12345678u32.to_le_bytes().to_vec(),
+                ACT_GET_DEVICE_ID => DEVICE_TYPE_S421.to_le_bytes().to_vec(),
+                ACT_GET_FIRMWARE_VERSION => b"sensor-fw".to_vec(),
+                ACT_GET_DEVICE_NAME => b"S421".to_vec(),
+                ACT_GET_CALI_DATE => b"2026-12-01".to_vec(),
+                _ => panic!("unexpected command"),
+            };
+            Ok(pack_packet(1, &[vec![0x3e], data].concat()))
+        }
+    }
+
+    #[test]
+    fn ble_sensors_and_unknown_ids_skip_discovery_and_channel_count_queries() {
+        for id in [DEVICE_TYPE_S461, DEVICE_TYPE_S463, DEVICE_TYPE_S421, DEVICE_TYPE_S403,
+            DEVICE_TYPE_S453, 450, 451, 453, 0xabcd, 0] {
+            let mut transport = MetadataTransport::default();
+            transport.replies.push_back(Ok(pack_frames(1, &id.to_le_bytes())));
+            let (addr, device) = identify_ble_device(&mut transport).unwrap();
+            assert_eq!(addr, 1);
+            assert_eq!(device.identification, id);
+            if id == DEVICE_TYPE_S453 {
+                assert_eq!(device.system_info().device_name.as_deref(), Some("SUTO S453"));
+            }
+            assert!(device.system_info().serial_number.is_none());
+            assert!(device.system_info().firmware_version.is_none());
+            assert_eq!(channel_scan_limit(&mut transport, addr, Some(device)).unwrap(), 10);
+            assert_eq!(channel_scan_limit(&mut transport, addr, None).unwrap(), 10);
+            assert_eq!(transport.requests, vec![vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_ID]]);
+            let info = read_system_info(&mut transport, addr, Some(device));
+            let mut expected = vec![ACT_GET_DEVICE_ID, ACT_GET_SERIAL_NUMBER, ACT_GET_FIRMWARE_VERSION];
+            if device.uses_sensor_metadata_queries(None) && !matches!(id, DEVICE_TYPE_S461 | DEVICE_TYPE_S463) {
+                expected.push(ACT_GET_DEVICE_NAME);
+                if !is_metadata_only_device(id) {
+                    expected.push(ACT_GET_CALI_DATE);
+                }
+            } else {
+                assert!(info.calibration_date.is_none());
+                assert_eq!(info.device_name.as_deref(), device_model_name(id));
+            }
+            assert_eq!(transport.requests.iter().map(|request| request[2]).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn sensor_firmware_decodes_numeric_replies_and_preserves_text_versions() {
+        let device = DeviceInfo {
+            identification: DEVICE_TYPE_S463, identification_only: true, ..Default::default()
+        };
+        for (payload, expected) in [
+            (vec![0x64, 0, 0, 0], "1.00"),
+            (vec![0xcd, 0, 0, 0], "2.05"),
+            (vec![0x5e, 1, 0, 0], "3.50"),
+            (vec![0x64], "1.00"),
+            (b"2.05".to_vec(), "2.05"),
+            (b"v2.05\0".to_vec(), "v2.05"),
+        ] {
+            let mut transport = MetadataTransport::default();
+            transport.replies.extend([
+                Ok(pack_frames(1, &12345678u32.to_le_bytes())),
+                Ok(pack_frames(1, &payload)),
+            ]);
+            let info = read_system_info(&mut transport, 1, Some(device));
+            assert_eq!(info.firmware_version.as_deref(), Some(expected));
+            assert_eq!(transport.requests, vec![
+                vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_SERIAL_NUMBER],
+                vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_FIRMWARE_VERSION],
+            ]);
+        }
+        for payload in [vec![], vec![1, 2]] {
+            let mut transport = MetadataTransport::default();
+            transport.replies.extend([
+                Ok(pack_frames(1, &12345678u32.to_le_bytes())),
+                Ok(pack_frames(1, &payload)),
+            ]);
+            let info = read_system_info(&mut transport, 1, Some(device));
+            assert!(info.firmware_version.is_none());
+        }
+    }
+
+    #[test]
+    fn metadata_only_refresh_reads_name_and_firmware_even_if_serial_is_unsupported() {
+        let device = DeviceInfo {
+            identification: DEVICE_TYPE_S453, identification_only: true, ..Default::default()
+        };
+        let mut transport = MetadataTransport::default();
+        transport.replies.extend([
+            Err("Serial number unsupported".into()),
+            Ok(pack_frames(1, b"2.05")),
+            Ok(pack_frames(1, b"S453")),
+        ]);
+        let info = read_system_info(&mut transport, 1, Some(device));
+        assert_eq!(info.device_id, Some(DEVICE_TYPE_S453));
+        assert_eq!(info.device_name.as_deref(), Some("S453"));
+        assert_eq!(info.firmware_version.as_deref(), Some("2.05"));
+        assert!(info.serial_number.is_none());
+        assert_eq!(transport.requests, vec![
+            vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_SERIAL_NUMBER],
+            vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_FIRMWARE_VERSION],
+            vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_NAME],
+        ]);
+    }
+
+    #[test]
+    fn ble_known_displays_keep_discovery_and_reported_channel_limit() {
+        for id in [DEVICE_TYPE_S331, DEVICE_TYPE_S120, 0x106a, 0x1071, 0x109a, 0x1222, 0x1224] {
+            let mut transport = MetadataTransport::default();
+            transport.replies.extend([
+                Ok(pack_frames(1, &id.to_le_bytes())),
+                Ok(pack_frames(1, &[1, id as u8, (id >> 8) as u8, 205, 0x4e, 0x61, 0xbc, 0])),
+                Ok(pack_frames(1, &[48])),
+            ]);
+            let (addr, device) = identify_ble_device(&mut transport).unwrap();
+            assert_eq!(device.system_info().serial_number.as_deref(), Some("12345678"));
+            assert_eq!(channel_scan_limit(&mut transport, addr, Some(device)).unwrap(), 48);
+            assert_eq!(transport.requests, vec![
+                vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_ID],
+                vec![CMD_DISCOVERY_ASCII], CMD_GET_MAX_CHANNELS.to_vec(),
+            ]);
+        }
+    }
+
+    #[test]
+    fn ble_display_discovery_validates_reply_and_tries_broadcast() {
+        let mut transport = MetadataTransport::default();
+        transport.replies.extend([
+            Ok(pack_frames(1, &[0x65, 0x10])),
+            Ok(pack_frames(1, &[1, 0x65])),
+            Ok(pack_frames(1, &[1, 0x65, 0x10, 205, 0x4e, 0x61, 0xbc, 0])),
+        ]);
+        assert_eq!(identify_ble_device(&mut transport).unwrap().1.identification, DEVICE_TYPE_S331);
+        assert_eq!(transport.requests[1..], [vec![CMD_DISCOVERY_ASCII], vec![CMD_DISCOVERY_ASCII]]);
+        transport.reject = true;
+        assert!(identify_ble_device(&mut transport).is_err());
+    }
+
+    #[test]
+    fn failed_ble_id_query_does_not_guess_a_display_profile() {
+        for reply in [
+            Err("timeout".into()),
+            Ok(pack_frames(1, &[0x14])),
+            Ok(pack_packet(1, &[0x3f, 1, 0, 0, 0])),
+        ] {
+            let mut transport = MetadataTransport::default();
+            transport.replies.push_back(reply);
+            assert!(identify_ble_device(&mut transport).is_err());
+            assert_eq!(transport.requests, vec![vec![CTY_SYS_INFO, SUB_NONE, ACT_GET_DEVICE_ID]]);
+        }
+    }
+
+    #[test]
+    fn displays_do_not_send_sensor_queries_on_refresh() {
+        for id in [DEVICE_TYPE_S330, DEVICE_TYPE_S331, DEVICE_TYPE_S600, DEVICE_TYPE_S120] {
+            let device = DeviceInfo {
+                identification: id, software_version: 205, serial_number: 12345678,
+                ..Default::default()
+            };
+            let mut transport = MetadataTransport::default();
+            for _ in 0..2 {
+                let info = read_system_info(&mut transport, 1, Some(device));
+                assert_eq!(info.device_id, Some(id));
+                assert_eq!(info.serial_number.as_deref(), Some("12345678"));
+                assert_eq!(info.firmware_version.as_deref(), Some("2.05"));
+                if id == DEVICE_TYPE_S331 {
+                    assert_eq!(info.device_name.as_deref(), Some("SUTO S331"));
+                }
+                if id == DEVICE_TYPE_S120 {
+                    assert_eq!(info.device_name.as_deref(), Some("SUTO S120"));
+                }
+            }
+            assert!(transport.requests.is_empty());
+        }
+        let mut transport = MetadataTransport::default();
+        let info = read_system_info(&mut transport, 1, None);
+        assert!(info.device_id.is_none());
+        assert!(info.firmware_version.is_none());
+        assert!(transport.requests.is_empty());
+    }
+
+    #[test]
+    fn sensors_keep_existing_queries_and_discovery_fallback() {
+        let device = DeviceInfo {
+            identification: DEVICE_TYPE_S421, software_version: 154, serial_number: 12345678,
+            ..Default::default()
+        };
+        let mut transport = MetadataTransport::default();
+        let info = read_system_info(&mut transport, 1, Some(device));
+        assert_eq!(info.device_name.as_deref(), Some("S421"));
+        assert_eq!(info.firmware_version.as_deref(), Some("sensor-fw"));
+        assert_eq!(transport.requests.iter().map(|request| request[2]).collect::<Vec<_>>(),
+            vec![ACT_GET_SERIAL_NUMBER, ACT_GET_DEVICE_ID, ACT_GET_FIRMWARE_VERSION, ACT_GET_DEVICE_NAME, ACT_GET_CALI_DATE]);
+        transport.reject = true;
+        transport.requests.clear();
+        let info = read_system_info(&mut transport, 1, Some(device));
+        assert_eq!(info.device_name.as_deref(), Some("SUTO S421"));
+        assert_eq!(info.firmware_version.as_deref(), Some("1.54"));
+        assert_eq!(transport.requests.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod poll_recovery_tests {
     use super::*;
     use crate::suto::logger::{clear_logs, get_logs};
+
+    struct PollProbeTransport {
+        requests: std::sync::Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl SutoTransport for PollProbeTransport {
+        fn is_open(&self) -> bool { true }
+        fn write(&mut self, _: &[u8], _: u32) -> Result<usize, String> {
+            panic!("test uses transaction override")
+        }
+        fn read(&mut self, _: usize, _: u32) -> Result<Vec<u8>, String> {
+            panic!("test uses transaction override")
+        }
+        fn close(&mut self) -> Result<(), String> { Ok(()) }
+        fn write_and_read_with_logging(&mut self, packet: &[u8], _: u32, _: bool, _: Option<&mut transport::PollCommandLogs>) -> Result<Vec<u8>, String> {
+            let command = &packet[2..packet.len() - 2];
+            self.requests.lock().unwrap().push(command.to_vec());
+            let payload = if command == CMD_GET_CH_COUNT {
+                vec![0]
+            } else if command == CMD_GET_MAX_CHANNELS {
+                vec![12]
+            } else {
+                assert_eq!(&command[..3], &CMD_GET_ONLINE_VAL_PREFIX);
+                let mut values = Vec::new();
+                for id in command[3]..command[3] + command[4] {
+                    values.extend_from_slice(&(id as f32).to_le_bytes());
+                    values.extend_from_slice(&[2, 14, 0]);
+                }
+                values
+            };
+            Ok(pack_frames(1, &payload))
+        }
+    }
+
+    #[test]
+    fn empty_channel_poll_uses_sensor_limit_without_count_probes_for_single_and_tcp() {
+        for id in [DEVICE_TYPE_S461, DEVICE_TYPE_S463, DEVICE_TYPE_S421,
+            DEVICE_TYPE_S403, DEVICE_TYPE_S423, DEVICE_TYPE_S403_V, DEVICE_TYPE_S423_V,
+            403, 423, 0xabcd, 0, DEVICE_TYPE_S331] {
+            for via_tcp in [false, true] {
+                let state = SutoState::new();
+                let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+                let transport: Box<dyn SutoTransport> = Box::new(PollProbeTransport {
+                    requests: requests.clone(),
+                });
+                let device = DeviceInfo { identification: id, ..Default::default() };
+                if via_tcp {
+                    state.tcp_devices.lock().unwrap().insert("test:502".into(), TcpDeviceSession {
+                        endpoint: "test:502".into(), host: "test".into(), port: 502,
+                        transport, dev_addr: 1, device_info: Some(device), channels: Vec::new(),
+                        serial_number: None, device_name: None, poll_health: PollHealthState::default(),
+                    });
+                } else {
+                    *state.transport.lock().unwrap() = Some(transport);
+                    *state.device_info.lock().unwrap() = Some(device);
+                }
+                let is_display = id == DEVICE_TYPE_S331;
+                let count = if is_display { 12 } else { 10 };
+                for _ in 0..2 {
+                    *state.last_values_cache.lock().unwrap() = None;
+                    let values = poll_native_values_blocking(&state).unwrap();
+                    assert_eq!(values.len(), count as usize);
+                    assert_eq!(values.first().unwrap().id, 1);
+                    assert_eq!(values.last().unwrap().id, count);
+                    assert_eq!(values.last().unwrap().value, Some(count as f64));
+                }
+                let mut expected = Vec::new();
+                for _ in 0..2 {
+                    if is_display {
+                        expected.extend([CMD_GET_CH_COUNT.to_vec(), CMD_GET_MAX_CHANNELS.to_vec()]);
+                    }
+                    expected.push(vec![0x04, 0x01, 0x01, 1, count]);
+                }
+                assert_eq!(*requests.lock().unwrap(), expected, "id={id:x}, tcp={via_tcp}");
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_only_devices_skip_channels_and_values_even_with_stale_caches() {
+        for id in METADATA_ONLY_DEVICE_IDS {
+            for via_tcp in [false, true] {
+                let state = SutoState::new();
+                let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+                let transport: Box<dyn SutoTransport> = Box::new(PollProbeTransport {
+                    requests: requests.clone(),
+                });
+                let device = DeviceInfo { identification: id, ..Default::default() };
+                let channels = vec![ChannelInfo { id: 1, ..Default::default() }];
+                *state.device_info.lock().unwrap() = Some(device);
+                *state.cached_channels.lock().unwrap() = channels.clone();
+                let mut value = make_timeout_value(&channels[0]);
+                value.status = "normal".into();
+                value.value = Some(42.0);
+                *state.last_values_cache.lock().unwrap() = Some((std::time::Instant::now(), vec![value]));
+                if via_tcp {
+                    state.tcp_devices.lock().unwrap().insert("test:502".into(), TcpDeviceSession {
+                        endpoint: "test:502".into(), host: "test".into(), port: 502,
+                        transport, dev_addr: 1, device_info: Some(device), channels: channels.clone(),
+                        serial_number: None, device_name: None, poll_health: PollHealthState::default(),
+                    });
+                } else {
+                    *state.transport.lock().unwrap() = Some(transport);
+                }
+                assert!(poll_native_values_blocking(&state).unwrap().is_empty());
+                assert!(read_device_channels(&state).unwrap().is_empty());
+                assert!(state.cached_channels.lock().unwrap().is_empty());
+                assert!(poll_native_values_blocking(&state).unwrap().is_empty());
+                if via_tcp {
+                    let mut devices = state.tcp_devices.lock().unwrap();
+                    let session = devices.get_mut("test:502").unwrap();
+                    assert!(session.channels.is_empty());
+                    assert!(poll_device_channels_values(
+                        &mut session.transport, 1, &channels, Some(device), &mut session.poll_health
+                    ).is_empty());
+                }
+                assert!(requests.lock().unwrap().is_empty(), "id={id:x}, tcp={via_tcp}");
+            }
+        }
+    }
 
     struct FlakyReconnectTransport {
         open: bool,
@@ -3296,6 +3711,24 @@ mod poll_recovery_tests {
             ..Default::default()
         }];
 
+        let addr = 0x79;
+        let packet = pack_packet(addr, &[4, 1, 1, 1, 1]);
+        let count_starts = || get_logs(0).iter().filter(|entry| entry.command.as_ref()
+            .is_some_and(|command| command.tx == packet && command.status == logger::CommandStatus::Running)).count();
+        let mut health = PollHealthState::default();
+        let mut healthy_transport: Box<dyn SutoTransport> = Box::new(FlakyReconnectTransport {
+            open: true,
+            fail_writes: false,
+            reconnect_should_succeed: true,
+            reconnect_calls: 0,
+            reply_value: 42.5,
+        });
+        for _ in 0..15 {
+            let values = poll_device_channels_values(&mut healthy_transport, addr, &channels, None, &mut health);
+            assert_eq!(values[0].value, Some(42.5));
+        }
+        assert_eq!(count_starts(), 10);
+
         let mut transport: Box<dyn SutoTransport> = Box::new(FlakyReconnectTransport {
             open: true,
             fail_writes: true,
@@ -3303,12 +3736,11 @@ mod poll_recovery_tests {
             reconnect_calls: 0,
             reply_value: 42.5,
         });
-        let mut health = PollHealthState::default();
 
         // Simulate 15 consecutive failed polls (clearing backoff so each poll records an error)
         for _ in 0..15 {
             health.last_reconnect_attempt = None;
-            let vals = poll_device_channels_values(&mut transport, 1, &channels, &mut health);
+            let vals = poll_device_channels_values(&mut transport, addr, &channels, None, &mut health);
             assert_eq!(vals.len(), 1);
             assert_eq!(vals[0].id, 1);
             assert_eq!(vals[0].value, Some(-9999.0));
@@ -3317,6 +3749,9 @@ mod poll_recovery_tests {
 
         assert_eq!(health.consecutive_errors, 15);
         let logs = get_logs(0);
+        assert!(logs.iter().any(|entry| entry.command.as_ref().is_some_and(|command|
+            command.tx == packet && command.status == logger::CommandStatus::Failed
+                && command.error.as_ref().is_some_and(|error| error.contains("TCP write error")))));
         let warn_poll_logs: Vec<_> = logs
             .iter()
             .filter(|l| l.tag == "SUTO_VAL" && l.message.starts_with("Poll failed ("))
@@ -3340,12 +3775,18 @@ mod poll_recovery_tests {
         });
         health.last_reconnect_attempt = None;
 
-        let recovered_vals = poll_device_channels_values(&mut recovered_transport, 1, &channels, &mut health);
+        let recovered_vals = poll_device_channels_values(&mut recovered_transport, addr, &channels, None, &mut health);
         assert_eq!(recovered_vals.len(), 1);
         assert_eq!(recovered_vals[0].id, 1);
         assert_eq!(recovered_vals[0].status, "normal");
         assert!((recovered_vals[0].value.unwrap() - 42.5).abs() < 1e-3);
         assert_eq!(health.consecutive_errors, 0);
+
+        for _ in 0..14 {
+            let values = poll_device_channels_values(&mut recovered_transport, addr, &channels, None, &mut health);
+            assert_eq!(values[0].value, Some(42.5));
+        }
+        assert_eq!(count_starts(), 19);
 
         let logs_after = get_logs(0);
         assert!(logs_after

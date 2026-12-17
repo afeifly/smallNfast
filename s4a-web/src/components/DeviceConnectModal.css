@@ -980,7 +980,7 @@
   text-overflow: ellipsis;
 }
 
-.suto-channel-unit {
+.device-connect-modal .suto-channel-unit {
   font-size: 11px;
   font-weight: 700;
   color: #008768;

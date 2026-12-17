@@ -11,6 +11,7 @@
 
 import TauriSutoAPI from './TauriSutoAPI';
 import { resolveChannelResolution } from '../util/resolution';
+import { isMetadataOnlyDevice } from '../util/platform';
 import { readS46xLog, readS46xLoggerStatus } from './s46xLogger';
 import commandNames from './sutoCommandNames.json';
 import { createCommandLog, formatCommandLog } from './commandLog';
@@ -65,7 +66,14 @@ export const SUTO_BLE_CONFIG = {
 };
 
 // SUTO Device Model Mapping based on NProtocolHeader.java
+export const DEVICE_TYPE_S453 = 0x1014;
+
 export const SUTO_DEVICE_MODELS = {
+  403: 'S403',
+  [DEVICE_TYPE_S453]: 'S453',
+  450: 'S450',
+  451: 'S451',
+  453: 'S453',
   0x1049: 'S132',
   0x104b: 'S120',
   0x1052: 'DS320',
@@ -133,6 +141,8 @@ const BLE_MIN_COMMAND_GAP_MS = 50;
 const BLE_MAX_COMMAND_GAP_MS = 300;
 const BLE_GAP_BACKOFF_MS = 50;
 const BLE_GAP_RECOVERY_RESPONSES = 10;
+const MAX_VALUE_SUCCESS_LOGS = 10;
+const MAX_POLL_ERROR_LOGS = 10;
 
 class BleResponseTimeoutError extends Error {}
 
@@ -163,6 +173,8 @@ export class BleSutoManager {
     this._bleLock = Promise.resolve();
     this._pendingRxCallback = null;
     this._activePacket = null;
+    this._logCommunication = true;
+    this._successfulValueCommands = 0;
     this._resetCommandPacing();
     this.historyBuffer = new Map();
     this._isManualDisconnect = false;
@@ -241,6 +253,7 @@ export class BleSutoManager {
       return await this._setupGattAndIdentify(device);
     } catch (err) {
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_CONN', `BLE connection failed: ${err.message}`);
+      await this.disconnect();
       throw err;
     }
   }
@@ -344,6 +357,7 @@ export class BleSutoManager {
    */
   async _setupGattAndIdentify(device) {
     this._isManualDisconnect = false;
+    this._successfulValueCommands = 0;
     this._resetCommandPacing();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
@@ -441,8 +455,10 @@ export class BleSutoManager {
     this.txChar.addEventListener('characteristicvaluechanged', (e) => {
       const dv = e.target.value;
       const val = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
-      const hex = Array.from(val).map(b => b.toString(16).padStart(2, '0')).join(' ');
-      TauriSutoAPI.logClientEvent('DEBUG', 'BLE_RX', `BLE chunk received (${val.length} bytes): ${hex}`);
+      if (this._logCommunication) {
+        const hex = Array.from(val).map(b => b.toString(16).padStart(2, '0')).join(' ');
+        TauriSutoAPI.logClientEvent('DEBUG', 'BLE_RX', `BLE chunk received (${val.length} bytes): ${hex}`);
+      }
       for (let i = 0; i < val.length; i++) {
         this.rxBuffer.push(val[i]);
       }
@@ -460,60 +476,10 @@ export class BleSutoManager {
       `🎉 BLE connected and notifications active on "${device.name}"`
     );
 
-    // Perform Device Identification ('A')
-    // SUTO BLE sensors operate point-to-point on Address 1 by default (suto_lib SUTOProtocol.DEVICE_ADDR = 1).
-    TauriSutoAPI.logClientEvent('INFO', 'BLE_DISC', "Sending Device Information query ('A') over BLE...");
-    let activeAddr = 1;
-    let devInfo = null;
-
-    const discPkt1 = this._packPacket(1, [0x41]); // 'A' on address 1
-    const discPkt0 = this._packPacket(0, [0x41]); // 'A' on broadcast address 0
-    try {
-      const reply1 = await this.writeAndRead(discPkt1, 2000);
-      devInfo = this._parseDeviceIdResponse(reply1);
-      activeAddr = (reply1 && reply1.length && reply1[0] !== 0) ? reply1[0] : 1;
-    } catch (errAddr1) {
-      TauriSutoAPI.logClientEvent('ERROR', 'BLE_DISC', `Address 1 query failed: ${this._commandFailureMessage(discPkt1, errAddr1)}, trying address 0...`);
-      try {
-        const reply0 = await this.writeAndRead(discPkt0, 2000);
-        devInfo = this._parseDeviceIdResponse(reply0);
-        activeAddr = (reply0 && reply0.length && reply0[0] !== 0) ? reply0[0] : 1;
-      } catch (errAddr0) {
-        TauriSutoAPI.logClientEvent('ERROR', 'BLE_DISC', `Address discovery fallback: ${this._commandFailureMessage(discPkt0, errAddr0)}`);
-      }
-    }
-
-    this.devAddr = activeAddr;
-    if (devInfo) {
-      this.systemInfo = devInfo;
-      TauriSutoAPI.logClientEvent(
-        'INFO',
-        'BLE_DISC',
-        `🎉 SUTO BLE Identified! Device: ${devInfo.device_name}, SN: ${devInfo.serial_number}, FW: ${devInfo.firmware_version}`
-      );
-    } else {
-      let serialNumber = null;
-      try {
-        const serialBytes = await this.sendCommand(0x01, 0xff, 0x03);
-        if (serialBytes.length < 4) throw new Error('Serial number response is incomplete');
-        const bytes = Uint8Array.from(serialBytes);
-        serialNumber = String(new DataView(bytes.buffer).getUint32(0, true));
-        TauriSutoAPI.logClientEvent('INFO', 'BLE_DISC', `Serial number read from device: ${serialNumber}`);
-      } catch (error) {
-        const packet = this._packPacket(this.devAddr || 1, [0x01, 0xff, 0x03]);
-        TauriSutoAPI.logClientEvent('ERROR', 'BLE_DISC', `Could not read serial number: ${this._commandFailureMessage(packet, error)}`);
-      }
-      this.systemInfo = {
-        serial_number: serialNumber,
-        device_id: 0,
-        device_name: device.name || 'SUTO BLE Device',
-        firmware_version: 'v1.0',
-        hardware_version: 'v1.0',
-      };
-    }
+    this.systemInfo = await this._identifyDevice();
 
     return {
-      address: activeAddr,
+      address: this.devAddr,
       device: this.systemInfo.device_name,
       name: device.name || this.systemInfo.device_name,
       serial: this.systemInfo.serial_number,
@@ -527,6 +493,86 @@ export class BleSutoManager {
       TauriSutoAPI.logClientEvent('ERROR', 'BLE_CONN', `BLE connection failed: ${err.message}`);
       throw err;
     }
+  }
+
+  _isDisplayDevice(deviceId = this.systemInfo?.device_id) {
+    return [
+      0x104b, 0x1052, 0x1053, 0x1055, 0x1060, 0x1061, 0x1062,
+      0x1064, 0x1065, 0x1066, 0x1067, 0x1068,
+      0x1071, 0x1073, 0x107e, 0x1080, 0x1082, 0x109a, 0x109b,
+    ].includes(deviceId)
+      || (deviceId >= 0x1069 && deviceId <= 0x106f)
+      || (deviceId >= 0x121e && deviceId <= 0x1224);
+  }
+
+  async _identifyDevice() {
+    this.devAddr = 1;
+    let deviceId;
+    try {
+      const bytes = await this.sendCommand(0x01, 0xff, 0x07);
+      if (bytes.length < 2) throw new Error('Device ID response is incomplete');
+      deviceId = bytes[0] | (bytes[1] << 8);
+    } catch (error) {
+      TauriSutoAPI.logClientEvent('ERROR', 'BLE_DISC', `GET_DEVICE_ID failed: ${error.message}`);
+      throw error;
+    }
+
+    if (this._isDisplayDevice(deviceId)) {
+      for (const address of [1, 0]) {
+        try {
+          const raw = await this.writeAndRead(this._packPacket(address, [0x41]), 2000);
+          const payload = this._deframeMultiFrame(raw);
+          if (payload.length < 8) throw new Error('Device discovery response is incomplete');
+          this.devAddr = raw[0] || 1;
+          return this._parseDeviceIdResponse(raw);
+        } catch (error) {
+          TauriSutoAPI.logClientEvent('WARN', 'BLE_DISC', `Discovery at address ${address} failed: ${error.message}`);
+          if (address === 0) throw error;
+        }
+      }
+    }
+
+    const info = {
+      device_id: deviceId,
+      device_name: SUTO_DEVICE_MODELS[deviceId] || null,
+      serial_number: null,
+      firmware_version: null,
+      hardware_version: null,
+    };
+    const metadataCommands = [[0x03, 'serial_number'], [0x39, 'firmware_version']];
+    if (isMetadataOnlyDevice(deviceId)) metadataCommands.push([0x51, 'device_name']);
+    for (const [action, field] of metadataCommands) {
+      try {
+        const bytes = await this.sendCommand(0x01, 0xff, action);
+        if (field === 'serial_number') {
+          if (bytes.length < 4) throw new Error('Serial number response is incomplete');
+          const data = Uint8Array.from(bytes);
+          info[field] = String(new DataView(data.buffer).getUint32(0, true));
+        } else if (field === 'firmware_version') {
+          info[field] = this._parseFirmwareVersion(bytes);
+        } else {
+          const value = new TextDecoder().decode(Uint8Array.from(bytes)).trim();
+          if (!value) throw new Error(`${field} response is empty`);
+          info[field] = value;
+        }
+      } catch (error) {
+        TauriSutoAPI.logClientEvent('WARN', 'BLE_DISC', `Could not read ${field}: ${error.message}`);
+      }
+    }
+    return info;
+  }
+
+  _parseFirmwareVersion(bytes) {
+    const data = Uint8Array.from(bytes);
+    if (data.length > 1) {
+      const text = new TextDecoder().decode(data).replace(/\0+$/, '').trim();
+      if (text.length > 1 && /^[\x20-\x7e]+$/.test(text)) return text;
+    }
+    if (data.length !== 1 && data.length !== 4) {
+      throw new Error(`Invalid sensor firmware payload (${data.length} bytes)`);
+    }
+    const version = data.length === 1 ? data[0] : new DataView(data.buffer).getUint32(0, true);
+    return (version / 100).toFixed(2);
   }
 
   /**
@@ -611,6 +657,7 @@ export class BleSutoManager {
     this.device = null;
     this.systemInfo = null;
     this.rxBuffer = [];
+    this._successfulValueCommands = 0;
     this._resetCommandPacing();
     TauriSutoAPI.logClientEvent('INFO', 'BLE_CONN', 'BLE session closed');
   }
@@ -637,10 +684,14 @@ export class BleSutoManager {
    * concurrent Web Bluetooth GATT collisions that deadlock Chrome's renderer process.
    */
   async writeAndRead(packet, timeoutMs = 3000) {
+    const isValueCommand = packet[2] === 0x04 && packet[3] === 0x01 && packet[4] === 0x01;
     if (!this.isConnected()) {
       const error = new Error(this._commandFailureMessage(packet, new Error('BLE device not connected')));
-      this._logCommand({ ...createCommandLog(packet), status: 'FAILED', error: 'BLE device not connected' });
-      TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', error.message);
+      if (isValueCommand) this._successfulValueCommands = 0;
+      if (!isValueCommand || (this._consecutivePollErrors || 0) < MAX_POLL_ERROR_LOGS) {
+        this._logCommand({ ...createCommandLog(packet), status: 'FAILED', error: 'BLE device not connected' });
+        TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', error.message);
+      }
       throw error;
     }
 
@@ -649,9 +700,14 @@ export class BleSutoManager {
     this._bleLock = new Promise(resolve => { releaseLock = resolve; });
     let closelySpaced = false;
     let command;
+    let logErrors = true;
+    let logSuccess = true;
 
     try {
       await prevLock.catch(() => {});
+      logErrors = !isValueCommand || (this._consecutivePollErrors || 0) < MAX_POLL_ERROR_LOGS;
+      logSuccess = !isValueCommand || this._successfulValueCommands < MAX_VALUE_SUCCESS_LOGS;
+      this._logCommunication = logErrors && logSuccess;
       if (this._lastCommandFinishedAt !== null) {
         const remaining = this._commandGapMs - (Date.now() - this._lastCommandFinishedAt);
         if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
@@ -660,7 +716,7 @@ export class BleSutoManager {
       }
       this._activePacket = packet;
       command = createCommandLog(packet);
-      this._logCommand(command);
+      if (this._logCommunication) this._logCommand(command);
       const response = await this._executeWriteAndRead(packet, timeoutMs, command);
       const responseError = this._getResponseError(response);
       command.error ||= responseError?.message || null;
@@ -684,12 +740,20 @@ export class BleSutoManager {
         this._adjustCommandGap(Math.min(BLE_MAX_COMMAND_GAP_MS, this._commandGapMs + BLE_GAP_BACKOFF_MS), 'response timeout after a closely spaced command');
       }
       const message = this._commandFailureMessage(packet, error);
-      TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', message);
+      if (logErrors) TauriSutoAPI.logClientEvent('ERROR', 'BLE_RX', message);
       throw new Error(message, { cause: error });
     } finally {
-      if (command) this._logCommand(command);
+      if (command) {
+        const failed = command.status === 'FAILED';
+        if (isValueCommand) {
+          this._successfulValueCommands = failed ? 0
+            : Math.min(this._successfulValueCommands + 1, MAX_VALUE_SUCCESS_LOGS);
+        }
+        if (failed ? logErrors : logSuccess) this._logCommand(command);
+      }
       if (this._activePacket) this._lastCommandFinishedAt = Date.now();
       this._activePacket = null;
+      this._logCommunication = true;
       releaseLock();
     }
   }
@@ -744,8 +808,10 @@ export class BleSutoManager {
   async _executeWriteAndRead(packet, timeoutMs = 3000, command) {
     if (!this.isConnected()) throw new Error('BLE device not connected');
 
-    const hex = Array.from(packet).map(b => b.toString(16).padStart(2, '0')).join(' ');
-    TauriSutoAPI.logClientEvent('DEBUG', 'BLE_TX', `>> Writing ${packet.length} bytes over BLE: ${hex}`);
+    if (this._logCommunication) {
+      const hex = Array.from(packet).map(b => b.toString(16).padStart(2, '0')).join(' ');
+      TauriSutoAPI.logClientEvent('DEBUG', 'BLE_TX', `>> Writing ${packet.length} bytes over BLE: ${hex}`);
+    }
 
     this.rxBuffer = [];
     if (command) command.rx = this.rxBuffer;
@@ -812,7 +878,7 @@ export class BleSutoManager {
             const buf = [...this.rxBuffer];
             cleanup();
             const resHex = this._formatHex(buf);
-            TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Complete response received (${buf.length} bytes): ${resHex}`);
+            if (this._logCommunication) TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Complete response received (${buf.length} bytes): ${resHex}`);
             resolve(buf);
             return;
           }
@@ -828,7 +894,7 @@ export class BleSutoManager {
               const buf = [...this.rxBuffer];
               cleanup();
               const resHex = this._formatHex(buf);
-              TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Complete single frame received (${buf.length} bytes): ${resHex}`);
+              if (this._logCommunication) TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Complete single frame received (${buf.length} bytes): ${resHex}`);
               resolve(buf);
               return;
             }
@@ -839,7 +905,7 @@ export class BleSutoManager {
               const buf = [...this.rxBuffer];
               cleanup();
               const resHex = this._formatHex(buf);
-              TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Multi-frame transfer complete (${buf.length} bytes): ${resHex}`);
+              if (this._logCommunication) TauriSutoAPI.logClientEvent('INFO', 'BLE_RX', `<< Multi-frame transfer complete (${buf.length} bytes): ${resHex}`);
               resolve(buf);
               return;
             }
@@ -1073,6 +1139,11 @@ export class BleSutoManager {
   }
 
   async getChannels(options = {}) {
+    if (isMetadataOnlyDevice(this.systemInfo?.device_id)) {
+      this.cachedChannels = [];
+      TauriSutoAPI.logClientEvent('INFO', 'BLE_CH', 'Metadata-only device; skipping channel discovery');
+      return [];
+    }
     TauriSutoAPI.logClientEvent('INFO', 'BLE_CH', `Querying channel configuration for address ${this.devAddr}...`);
 
     // Check device model & firmware version
@@ -1084,18 +1155,19 @@ export class BleSutoManager {
     const useTransfOnly = isS330orS331 && swVer >= 1.54;
     const primaryPrefix = useTransfOnly ? 0x0B : 0x02;
 
-    // 1. Query Max channel count (`[0x01, 0xFF, 0x23]`) if supported by device
-    let maxScan = 16;
-    try {
-      const maxPkt = this._packPacket(this.devAddr, [0x01, 0xFF, 0x23]);
-      const maxReply = await this.writeAndRead(maxPkt, 1500);
-      const maxDeframed = this._deframeMultiFrame(maxReply);
-      if (maxDeframed && maxDeframed.length > 0 && maxDeframed[0] > 0) {
-        maxScan = Math.min(64, Math.max(1, maxDeframed[0]));
+    let maxScan = 10;
+    if (this._isDisplayDevice()) {
+      maxScan = 32;
+      try {
+        const maxPkt = this._packPacket(this.devAddr, [0x01, 0xFF, 0x23]);
+        const maxReply = await this.writeAndRead(maxPkt, 1500);
+        const maxDeframed = this._deframeMultiFrame(maxReply);
+        if (!maxDeframed?.[0]) throw new Error('Invalid max channel count');
+        maxScan = Math.min(64, maxDeframed[0]);
         TauriSutoAPI.logClientEvent('INFO', 'BLE_CH', `Device reported max channel count: ${maxScan}`);
+      } catch (error) {
+        TauriSutoAPI.logClientEvent('WARN', 'BLE_CH', `Max channel query failed; scanning display channels 1..32: ${error.message}`);
       }
-    } catch (_) {
-      // Older sensors do not support CMD_GET_MAX_CHANNELS, scan up to default maxScan
     }
 
     // 2. Scan channels in batches of 5 matching SUTO protocol / CSLib & Rust desktop
@@ -1256,11 +1328,11 @@ export class BleSutoManager {
   }
 
   async getMeasurementData() {
+    if (isMetadataOnlyDevice(this.systemInfo?.device_id)) return [];
     if (!this.cachedChannels.length) return [];
     const channels = [...this.cachedChannels].sort((a, b) => a.channel_id - b.channel_id);
     const now = Date.now();
     const TIMEOUT_SENTINEL = -9999;
-    const MAX_POLL_ERROR_LOGS = 10;
 
     const makeTimeoutRow = (chConfig) => {
       const chId = chConfig.channel_id;

@@ -10,7 +10,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
 
 const MAX_LOG_ENTRIES: usize = 1000;
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -109,41 +108,9 @@ static LOG_FILE_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn get_iso_timestamp() -> String {
-    let now = SystemTime::now();
-    let duration = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = duration.as_secs();
-    let millis = duration.subsec_millis();
-
-    // Convert UNIX seconds to UTC YYYY-MM-DD HH:MM:SS.mmm
-    let days = secs / 86400;
-    let rem_secs = secs % 86400;
-    let hours = rem_secs / 3600;
-    let mins = (rem_secs % 3600) / 60;
-    let s = rem_secs % 60;
-
-    // Approximate civil calendar calculation for simple standalone UTC timestamp
-    let (year, month, day) = civil_from_days(days as i64);
-
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-        year, month, day, hours, mins, s, millis
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, u8, u8) {
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 142401) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f %:z")
+        .to_string()
 }
 
 pub fn format_hex(data: &[u8]) -> String {
@@ -304,6 +271,21 @@ pub fn get_log_file_path() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_timestamp_uses_local_time_with_milliseconds_and_offset() {
+        let before = chrono::Local::now();
+        let timestamp = get_iso_timestamp();
+        let parsed = chrono::DateTime::parse_from_str(&timestamp, "%Y-%m-%d %H:%M:%S%.3f %:z").unwrap();
+        let after = chrono::Local::now();
+        assert_eq!(timestamp.len(), 30);
+        assert_eq!(
+            parsed.offset().local_minus_utc(),
+            before.offset().local_minus_utc()
+        );
+        assert!(parsed.timestamp_millis() >= before.timestamp_millis());
+        assert!(parsed.timestamp_millis() <= after.timestamp_millis());
+    }
 
     #[test]
     fn test_logger_buffer_and_hex() {

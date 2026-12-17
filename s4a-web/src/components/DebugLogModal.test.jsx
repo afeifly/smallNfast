@@ -175,4 +175,36 @@ describe('diagnostic log ordering', () => {
       window._mockSutoLogs = previousLogs;
     }
   });
+
+  it.each([
+    ['2026-12-17T02:39:04.392Z', -480, '2026-12-17 10:39:04.392 +08:00'],
+    ['2026-12-31T20:39:04.392Z', -480, '2027-01-01 04:39:04.392 +08:00'],
+    ['2026-12-17T02:39:04.392Z', 210, '2026-12-16 23:09:04.392 -03:30'],
+    ['2026-12-17T02:39:04.392Z', 0, '2026-12-17 02:39:04.392 +00:00'],
+  ])('shows and copies browser log timestamps in local time for %s with offset %i', async (instant, offset, expected) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(instant));
+    vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(offset);
+    vi.stubGlobal('__TAURI_INTERNALS__', undefined);
+    vi.stubGlobal('__S4A_LAN_BRIDGE__', false);
+    TauriSutoAPI.getLogs.mockRestore();
+    const writeText = vi.fn().mockResolvedValue();
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const previousLogs = window._mockSutoLogs;
+    window._mockSutoLogs = [];
+    try {
+      await TauriSutoAPI.logClientEvent('INFO', 'TEST', 'Local timestamp');
+      expect((await TauriSutoAPI.getLogs())[0].timestamp).toBe(expected);
+      await act(async () => {
+        render(<DebugLogModal isOpen onClose={vi.fn()} />);
+      });
+      expect(screen.getByText(expected)).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy All' }));
+      });
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining(`[${expected}]`));
+    } finally {
+      window._mockSutoLogs = previousLogs;
+    }
+  });
 });

@@ -1,3 +1,4 @@
+from datetime import date
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -23,8 +24,14 @@ def get_current_user(token: str = Depends(oauth2_scheme), session: Session = Dep
         raise credentials_exception
     
     user = session.exec(select(User).where(User.username == username)).first()
-    if user is None:
+    if user is None or user.is_deleted:
         raise credentials_exception
+    if user.end_date is not None and user.end_date < date.today():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account has been deactivated (past end date)",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 def get_current_admin_user(current_user: User = Depends(get_current_user)) -> User:

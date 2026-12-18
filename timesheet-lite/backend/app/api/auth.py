@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlmodel import Session, select
@@ -20,6 +20,18 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), ses
             headers={"WWW-Authenticate": "Bearer"},
         )
     
+    if user.is_deleted:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account has been deactivated",
+        )
+
+    if user.end_date is not None and user.end_date < date.today():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account has been deactivated (past end date)",
+        )
+
     if needs_rehash(user.password_hash):
         user.password_hash = get_password_hash(form_data.password)
         session.add(user)
@@ -30,8 +42,6 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), ses
     access_token = create_access_token(
         data={"sub": user.username, "role": user.role, "id": user.id}, expires_delta=access_token_expires
     )
-    return {"access_token": access_token, "token_type": "bearer"}
-
     return {"access_token": access_token, "token_type": "bearer"}
 
 @router.post("/login-as/{user_id}")

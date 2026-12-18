@@ -7,7 +7,7 @@
             <img src="../assets/logo.png" alt="Logo" class="help-logo" />
             <div class="title-info">
               <h2>About & Help</h2>
-              <span class="version">V1.0.3</span>
+              <span class="version">V{{ appVersion }}</span>
             </div>
           </div>
         </div>
@@ -23,7 +23,19 @@
           </div>
           <el-collapse-transition>
             <el-timeline v-show="showHistory">
-            <el-timeline-item timestamp="2026-05" placement="top" type="primary">
+            <el-timeline-item timestamp="2026-12" placement="top" type="primary">
+              <el-card>
+                <h4>V1.0.5 - UX, Stability & Lifecycle Controls</h4>
+                <ul>
+                  <li>Added clickable week picker on Log Work and Team Timesheets</li>
+                  <li>Enforced project actual close dates on timesheet logging and reports</li>
+                  <li>Filtered departed employees and closed projects in reports with an "Include Inactive" toggle</li>
+                  <li>Blocked login and invalidated sessions for employees past their end date</li>
+                  <li>Fixed backend DB connection pooling and added loading guards &amp; request cancellation</li>
+                </ul>
+              </el-card>
+            </el-timeline-item>
+            <el-timeline-item timestamp="2026-05" placement="top">
               <el-card>
                 <h4>V1.0.3 - Feature Expansion</h4>
                 <ul>
@@ -151,6 +163,7 @@
 <script setup>
 import { ref } from 'vue'
 
+const appVersion = __APP_VERSION__
 const activeNames = ref(['1', '2', '3', '4', '5'])
 const showHistory = ref(false)
 </script>

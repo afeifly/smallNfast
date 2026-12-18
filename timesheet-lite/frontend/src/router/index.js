@@ -98,4 +98,34 @@ router.beforeEach((to, from, next) => {
     }
 })
 
+// Recover automatically when a stale tab hits a 404 on a newly deployed chunk
+const CHUNK_RELOAD_KEY = 'chunk_reload_path'
+
+router.onError((error, to) => {
+    const msg = error?.message || ''
+    const isChunkError =
+        msg.includes('Failed to fetch dynamically imported module') ||
+        msg.includes('Importing a module script failed') ||
+        msg.includes('Unable to preload CSS')
+
+    if (isChunkError && to?.fullPath) {
+        if (sessionStorage.getItem(CHUNK_RELOAD_KEY) !== to.fullPath) {
+            sessionStorage.setItem(CHUNK_RELOAD_KEY, to.fullPath)
+            window.location.assign(to.fullPath)
+        }
+    }
+})
+
+router.afterEach(() => {
+    sessionStorage.removeItem(CHUNK_RELOAD_KEY)
+})
+
+window.addEventListener('vite:preloadError', () => {
+    const currentPath = window.location.pathname + window.location.search
+    if (sessionStorage.getItem(CHUNK_RELOAD_KEY) !== currentPath) {
+        sessionStorage.setItem(CHUNK_RELOAD_KEY, currentPath)
+        window.location.reload()
+    }
+})
+
 export default router

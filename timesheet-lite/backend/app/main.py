@@ -116,10 +116,16 @@ def on_startup():
         
         session.commit()
 
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
 @app.get("/")
 def read_root():
     if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+        return FileResponse(str(FRONTEND_DIST / "index.html"), headers=NO_CACHE_HEADERS)
     return {"message": "Welcome to the Timesheet System API"}
 
 
@@ -132,4 +138,4 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         file_path = FRONTEND_DIST / full_path
         if file_path.exists() and file_path.is_file():
             return FileResponse(str(file_path))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+        return FileResponse(str(FRONTEND_DIST / "index.html"), headers=NO_CACHE_HEADERS)

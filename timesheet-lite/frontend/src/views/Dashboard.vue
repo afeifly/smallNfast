@@ -9,7 +9,7 @@
               <template #header>
                 <div class="card-header">
                   <h3>Activity Feed</h3>
-                  <el-button type="text" @click="fetchLogs">Refresh</el-button>
+                  <el-button link type="primary" @click="fetchLogs">Refresh</el-button>
                 </div>
               </template>
               

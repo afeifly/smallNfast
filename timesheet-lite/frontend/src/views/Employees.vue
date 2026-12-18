@@ -95,7 +95,8 @@
           </el-select>
           <el-button 
             v-if="isAdmin" 
-            type="text" 
+            link
+            type="primary"
             style="margin-left: 10px;"
             @click="showCostCenterDialog = true"
           >

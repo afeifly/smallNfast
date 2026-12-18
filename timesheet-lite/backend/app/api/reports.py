@@ -12,6 +12,7 @@ router = APIRouter()
 def get_weekly_report(
     start_date: date,
     end_date: date,
+    include_inactive: bool = False,
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user)
 ):
@@ -24,6 +25,7 @@ def get_weekly_report(
     
     # Get all projects
     projects = session.exec(select(Project).where(Project.is_deleted == False)).all()
+    projects_by_id = {p.id: p for p in projects}
     
     # Get all VERIFIED timesheets for the date range
     timesheets = session.exec(
@@ -35,7 +37,32 @@ def get_weekly_report(
     
     # Build report data: users as rows, projects as columns
     report_data = []
+    active_project_ids = set()
+
     for user in users:
+        user_timesheets = [t for t in timesheets if t.user_id == user.id]
+        project_hours = {}
+        total_hours = 0
+
+        for timesheet in user_timesheets:
+            project = projects_by_id.get(timesheet.project_id)
+            if project:
+                project_name = project.name
+                project_hours[project_name] = project_hours.get(project_name, 0) + timesheet.hours
+                total_hours += timesheet.hours
+
+        left_before_period = user.end_date is not None and user.end_date < start_date
+        joined_after_period = user.start_date is not None and user.start_date > end_date
+        left_in_period = user.end_date is not None and start_date <= user.end_date <= end_date
+
+        # Exclude inactive/not-yet-joined employees unless requested or they have verified hours in this period
+        if not include_inactive and (left_before_period or joined_after_period) and total_hours == 0:
+            continue
+
+        for timesheet in user_timesheets:
+            if timesheet.hours > 0:
+                active_project_ids.add(timesheet.project_id)
+
         user_row = {
             "user_id": user.id,
             "username": user.username,
@@ -44,28 +71,22 @@ def get_weekly_report(
             "remark": user.remark or "",
             "start_date": user.start_date.isoformat() if user.start_date else "",
             "end_date": user.end_date.isoformat() if user.end_date else "",
-            "projects": {},
-            "total_hours": 0
+            "left_in_period": left_in_period,
+            "is_inactive": left_before_period,
+            "projects": project_hours,
+            "total_hours": total_hours
         }
-        
-        # Calculate hours per project for this user
-        user_timesheets = [t for t in timesheets if t.user_id == user.id]
-        for timesheet in user_timesheets:
-            project_id = timesheet.project_id
-            project = next((p for p in projects if p.id == project_id), None)
-            if project:
-                project_name = project.name
-                if project_name not in user_row["projects"]:
-                    user_row["projects"][project_name] = 0
-                user_row["projects"][project_name] += timesheet.hours
-                user_row["total_hours"] += timesheet.hours
-        
         report_data.append(user_row)
     
-    # Get list of all projects with details, sorted: custom projects first, default last
+    # Get list of projects with details, sorted: custom projects first, default last
+    # Hide projects closed before this period if they have 0 hours (unless include_inactive is True)
     sorted_projects = sorted(projects, key=lambda p: (p.is_default, p.name))
     project_details = []
     for p in sorted_projects:
+        closed_before_period = p.actual_closed_date is not None and p.actual_closed_date < start_date
+        if not include_inactive and closed_before_period and p.id not in active_project_ids:
+            continue
+
         project_details.append({
             "name": p.name,
             "full_name": p.full_name or "",
@@ -74,6 +95,7 @@ def get_weekly_report(
             "custom_id": p.custom_id,
             "start_date": p.start_date.isoformat() if p.start_date else "",
             "plan_closed_date": p.plan_closed_date.isoformat() if p.plan_closed_date else "",
+            "actual_closed_date": p.actual_closed_date.isoformat() if p.actual_closed_date else "",
             "is_default": p.is_default
         })
     
@@ -88,7 +110,12 @@ def get_dashboard_stats(
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_admin_user)
 ):
-    total_users = session.exec(select(func.count(User.id)).where(User.is_deleted == False)).one()
+    today = date.today()
+    total_users = session.exec(
+        select(func.count(User.id))
+        .where(User.is_deleted == False)
+        .where((User.end_date == None) | (User.end_date >= today))
+    ).one()
     total_projects = session.exec(select(func.count(Project.id)).where(Project.is_deleted == False).where(Project.is_default == False)).one()
     
     # Recent activity?

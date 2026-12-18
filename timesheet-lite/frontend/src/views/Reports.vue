@@ -24,8 +24,8 @@
             <span>Report</span>
             <div class="filters">
               <el-button-group>
-                <el-button @click="navigate(-1)" :disabled="reportType === 'custom'">&lt;</el-button>
-                <el-button @click="navigate(1)" :disabled="reportType === 'custom' || isNextDisabled">&gt;</el-button>
+                <el-button @click="navigate(-1)" :disabled="reportType === 'custom' || loading">&lt;</el-button>
+                <el-button @click="navigate(1)" :disabled="reportType === 'custom' || isNextDisabled || loading">&gt;</el-button>
               </el-button-group>
               
               <div class="date-pickers">
@@ -36,7 +36,7 @@
                   format="YYYY-MM-DD"
                   value-format="YYYY-MM-DD"
                   @change="handleDateChange"
-                  :disabled="reportType !== 'custom'"
+                  :disabled="reportType !== 'custom' || loading"
                   style="width: 140px"
                 />
                 <span class="separator">To</span>
@@ -47,21 +47,42 @@
                   format="YYYY-MM-DD"
                   value-format="YYYY-MM-DD"
                   @change="handleDateChange"
-                  :disabled="reportType !== 'custom'"
+                  :disabled="reportType !== 'custom' || loading"
                   style="width: 140px"
                 />
               </div>
               
               <el-button-group v-if="!isEmployee">
-                <el-button :type="reportType === 'month' ? 'primary' : ''" @click="setMonth">Monthly</el-button>
-                <el-button :type="reportType === 'year' ? 'primary' : ''" @click="setYear">Yearly</el-button>
-                <el-button :type="reportType === 'custom' ? 'primary' : ''" @click="setCustom">Custom</el-button>
+                <el-button :type="reportType === 'month' ? 'primary' : ''" :disabled="loading" @click="setMonth">Monthly</el-button>
+                <el-button :type="reportType === 'year' ? 'primary' : ''" :disabled="loading" @click="setYear">Yearly</el-button>
+                <el-button :type="reportType === 'custom' ? 'primary' : ''" :disabled="loading" @click="setCustom">Custom</el-button>
               </el-button-group>
+
+              <el-checkbox
+                v-if="!isEmployee"
+                v-model="includeInactive"
+                :disabled="loading"
+                @change="fetchReport"
+              >
+                Include Inactive
+              </el-checkbox>
             </div>
           </div>
-          <el-button type="primary" @click="exportReport" v-if="!isEmployee">Export Excel</el-button>
+          <el-button type="primary" @click="exportReport" :disabled="loading" v-if="!isEmployee">Export Excel</el-button>
         </div>
       </template>
+
+      <div class="loading-bar-track">
+        <el-progress
+          v-if="loading"
+          :percentage="100"
+          :indeterminate="true"
+          :duration="1"
+          :show-text="false"
+          :stroke-width="3"
+          color="#6366f1"
+        />
+      </div>
       
       <div class="report-table-header">
         <h2 class="report-title">R&D Staff Time sheet</h2>
@@ -71,8 +92,20 @@
         </div>
       </div>
       
-      <el-table :data="reportData.users" border stripe max-height="600">
-        <el-table-column prop="full_name" label="Full Name" width="150" fixed />
+      <el-table v-loading="loading" :data="reportData.users" border stripe>
+        <el-table-column prop="full_name" label="Full Name" width="170" fixed>
+          <template #default="scope">
+            <span>{{ scope.row.full_name }}</span>
+            <el-tag
+              v-if="scope.row.left_in_period || scope.row.is_inactive"
+              size="small"
+              type="info"
+              style="margin-left: 6px;"
+            >
+              Left
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="cost_center" label="Cost Center" width="120" />
         
         <!-- Dynamic project columns with multi-line headers -->
@@ -109,14 +142,20 @@
         </el-table-column>
         <el-table-column prop="remark" label="Mark" width="100" />
         <el-table-column prop="start_date" label="Start Date" width="110" />
-        <el-table-column prop="end_date" label="End Date" width="110" />
+        <el-table-column prop="end_date" label="End Date" width="110">
+          <template #default="scope">
+            <span :class="{ 'left-date-highlight': scope.row.left_in_period }">
+              {{ scope.row.end_date }}
+            </span>
+          </template>
+        </el-table-column>
       </el-table>
     </el-card>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import api from '../api/axios'
 import { ElMessage } from 'element-plus'
 import ExcelJS from 'exceljs'
@@ -129,11 +168,14 @@ const isEmployee = computed(() => authStore.user?.role === 'employee')
 
 const stats = ref({ total_users: 0, total_projects: 0 })
 const reportData = ref({ users: [], projects: [] })
+const loading = ref(false)
+let activeController = null
 
 const dateRange = ref([]) // Deprecated/Unused now, but cleaning up refs below
 const startDate = ref('')
 const endDate = ref('')
 const reportType = ref('custom') // 'custom', 'month', 'year'
+const includeInactive = ref(false)
 
 const headerDateRange = computed(() => {
   if (!startDate.value || !endDate.value) return ''
@@ -174,6 +216,13 @@ const fetchStats = async () => {
 }
 
 const fetchReport = async () => {
+  if (activeController) {
+    activeController.abort()
+  }
+  const controller = new AbortController()
+  activeController = controller
+  loading.value = true
+
   try {
     const params = {}
     if (startDate.value && endDate.value) {
@@ -195,19 +244,29 @@ const fetchReport = async () => {
       }
     }
 
-    const response = await api.get('/reports/weekly', { params })
+    params.include_inactive = includeInactive.value
+
+    const response = await api.get('/reports/weekly', { params, signal: controller.signal })
     reportData.value = response.data
   } catch (error) {
+    if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') return
     ElMessage.error('Failed to fetch report')
+  } finally {
+    if (activeController === controller) {
+      loading.value = false
+      activeController = null
+    }
   }
 }
 
 const handleDateChange = () => {
+  if (loading.value) return
   reportType.value = 'custom'
   fetchReport()
 }
 
 const setMonth = () => {
+  if (loading.value) return
   const start = dayjs().startOf('month').format('YYYY-MM-DD')
   const end = dayjs().endOf('month').format('YYYY-MM-DD')
   startDate.value = start
@@ -217,6 +276,7 @@ const setMonth = () => {
 }
 
 const setYear = () => {
+  if (loading.value) return
   const start = dayjs().startOf('year').format('YYYY-MM-DD')
   const end = dayjs().endOf('year').format('YYYY-MM-DD')
   startDate.value = start
@@ -226,13 +286,14 @@ const setYear = () => {
 }
 
 const setCustom = () => {
+  if (loading.value) return
   reportType.value = 'custom'
   // We don't necessarily need to clear the date range, or we can leave it as is.
   // The user will then naturally pick a date.
 }
 
 const navigate = (direction) => {
-  if (reportType.value === 'custom' || !startDate.value || !endDate.value) return
+  if (loading.value || reportType.value === 'custom' || !startDate.value || !endDate.value) return
 
   let start = dayjs(startDate.value)
   let end = dayjs(endDate.value)
@@ -449,6 +510,12 @@ onMounted(() => {
   fetchStats()
   fetchReport()
 })
+
+onUnmounted(() => {
+  if (activeController) {
+    activeController.abort()
+  }
+})
 </script>
 
 <style scoped>
@@ -485,6 +552,10 @@ onMounted(() => {
 .report-card :deep(.el-card__body) {
   padding: 20px;
   overflow-x: auto;
+}
+.loading-bar-track {
+  height: 3px;
+  margin-bottom: 10px;
 }
 .project-header {
   line-height: 1.3;
@@ -552,5 +623,9 @@ onMounted(() => {
 .separator {
   color: #606266;
   font-size: 14px;
+}
+.left-date-highlight {
+  color: #e6a23c;
+  font-weight: 600;
 }
 </style>

@@ -6,6 +6,17 @@
           <el-alert title="Admins cannot log work" type="warning" :closable="false" show-icon />
         </div>
         <el-card v-else class="timesheet-card">
+          <div class="loading-bar-track">
+            <el-progress
+              v-if="loading"
+              :percentage="100"
+              :indeterminate="true"
+              :duration="1"
+              :show-text="false"
+              :stroke-width="3"
+              color="#6366f1"
+            />
+          </div>
           <el-alert 
             v-if="hasTooOldDays" 
             :title="`Some days in this week are older than the ${logWorkLimitDays}-day limit and cannot be edited.`" 
@@ -18,11 +29,11 @@
             <h3>Log Work (Mon - Sun)</h3>
             <div class="header-actions">
                <div class="week-navigation">
-                  <el-button @click="changeWeek(-1)">Previous Week</el-button>
-                  <span class="week-range">{{ weekRange }}</span>
-                  <el-button @click="changeWeek(1)" :disabled="isCurrentWeek">Next Week</el-button>
+                  <el-button @click="changeWeek(-1)" :disabled="loading">Previous Week</el-button>
+                  <WeekRangePicker v-model="currentDate" :week-range="weekRange" :disabled="loading" @change="fetchData" />
+                  <el-button @click="changeWeek(1)" :disabled="isCurrentWeek || loading">Next Week</el-button>
                </div>
-               <el-button type="primary" @click="saveTimesheet" :loading="saving" :disabled="isWeekApproved">
+               <el-button type="primary" @click="saveTimesheet" :loading="saving" :disabled="isWeekApproved || loading">
                   {{ isWeekApproved ? 'Week Approved' : 'Save Changes' }}
                </el-button>
             </div>
@@ -55,12 +66,13 @@
                 <h4>
                   {{ project.name }} 
                   <el-tag v-if="project.is_assigned" size="small" type="success">Assigned</el-tag>
+                  <el-tag v-if="project.actual_closed_date && project.actual_closed_date <= weekDays[6].date" size="small" type="info">Closed {{ project.actual_closed_date }}</el-tag>
                 </h4>
               </div>
               <div class="days-container">
                 <div v-for="(day, index) in weekDays" :key="index" class="day-column">
                   <!-- Removed day-label here -->
-                  <div class="slider-wrapper" v-if="getDayType(day.date) !== 'off'" :style="{ width: getSliderWidth(index, project.hours[index]) }">
+                  <div class="slider-wrapper" v-if="getDayType(day.date) !== 'off' && !isProjectClosedOnDate(project, day.date)" :style="{ width: getSliderWidth(index, project.hours[index]) }">
                     <el-slider 
                       v-model="project.hours[index]" 
                       :min="0" 
@@ -72,7 +84,7 @@
                       @change="handleHoursChange(project.id, day.date, project.hours[index])"
                     />
                   </div>
-                  <div class="hours-display" v-if="getDayType(day.date) !== 'off'">{{ project.hours[index] }}h</div>
+                  <div class="hours-display" v-if="getDayType(day.date) !== 'off' && !isProjectClosedOnDate(project, day.date)">{{ project.hours[index] }}h</div>
                 </div>
               </div>
 
@@ -101,20 +113,24 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import api from '../api/axios'
 import { ElMessage } from 'element-plus'
 import dayjs from 'dayjs'
+import WeekRangePicker from '../components/WeekRangePicker.vue'
 
 const authStore = useAuthStore()
 const saving = ref(false)
+const loading = ref(false)
 const route = useRoute()
 const router = useRouter()
 
 const currentDate = ref(dayjs())
 const projects = ref([])
+const projectsLoaded = ref(false)
+let activeController = null
 
 
 const timesheets = ref([])
@@ -149,8 +165,14 @@ const isCurrentWeek = computed(() => {
 
 
 const changeWeek = (offset) => {
+  if (loading.value) return
   currentDate.value = currentDate.value.add(offset, 'week')
   fetchData()
+}
+
+const isProjectClosedOnDate = (project, dateStr) => {
+  if (!project.actual_closed_date) return false
+  return dateStr > project.actual_closed_date
 }
 
 const getDayType = (date) => {
@@ -172,26 +194,58 @@ const weeklyLimit = computed(() => {
 })
 
 const fetchData = async () => {
+  if (activeController) {
+    activeController.abort()
+  }
+  const controller = new AbortController()
+  activeController = controller
+  loading.value = true
+
   try {
-    const [pRes, tRes, userProjectsRes, wRes] = await Promise.all([
-      api.get('/projects/'), // Get all projects (to find defaults)
+    const requests = [
       api.get('/timesheets/', {
         params: {
           start_date: weekDays.value[0].date,
           end_date: weekDays.value[6].date,
           user_id: authStore.user.id // Explicitly pass user_id
-        }
+        },
+        signal: controller.signal
       }),
-      api.get(`/users/${authStore.user.id}/projects`), // Get assigned projects
       api.get('/workdays/', {
         params: {
           start_date: weekDays.value[0].date,
           end_date: weekDays.value[6].date,
           user_id: authStore.user.id
-        }
+        },
+        signal: controller.signal
       })
-    ])
-    
+    ]
+
+    if (!projectsLoaded.value) {
+      requests.push(
+        api.get('/projects/', { signal: controller.signal }),
+        api.get(`/users/${authStore.user.id}/projects`, { signal: controller.signal })
+      )
+    }
+
+    const results = await Promise.all(requests)
+    const [tRes, wRes] = results
+
+    if (!projectsLoaded.value) {
+      const allProjects = results[2].data
+      const assignedProjects = results[3].data
+      const assignedIds = new Set(assignedProjects.map(p => p.id))
+
+      // Filter: Default projects OR Assigned projects, then sort: Assigned > Default
+      projects.value = allProjects
+        .filter(p => p.is_default || assignedIds.has(p.id))
+        .sort((a, b) => {
+          if (a.is_default === b.is_default) return 0
+          return a.is_default ? 1 : -1
+        })
+      projectsLoaded.value = true
+    }
+
     // Process WorkDays
     const map = {}
     wRes.data.forEach(item => {
@@ -199,36 +253,34 @@ const fetchData = async () => {
     })
     workDayMap.value = map
 
-    const allProjects = pRes.data
-    const assignedProjects = userProjectsRes.data
-    const assignedIds = new Set(assignedProjects.map(p => p.id))
-    
-    // Filter: Default projects OR Assigned projects
-    projects.value = allProjects.filter(p => p.is_default || assignedIds.has(p.id))
-    
     timesheets.value = tRes.data
-    
-    // Sort projects: Non-default (Assigned) > Default.
-    const sortedProjects = [...projects.value].sort((a, b) => {
-        if (a.is_default === b.is_default) return 0;
-        return a.is_default ? 1 : -1; 
-    })
-    
-    // Build grid
-    projectRows.value = sortedProjects.map(p => {
-      const hours = weekDays.value.map(day => {
-        const entry = timesheets.value.find(t => t.project_id === p.id && t.date === day.date)
-        return entry ? entry.hours : 0
+
+    // Build grid (exclude projects closed before the start of this week)
+    const weekStart = weekDays.value[0].date
+    projectRows.value = projects.value
+      .filter(p => !p.actual_closed_date || p.actual_closed_date >= weekStart)
+      .map(p => {
+        const hours = weekDays.value.map(day => {
+          if (p.actual_closed_date && day.date > p.actual_closed_date) return 0
+          const entry = timesheets.value.find(t => t.project_id === p.id && t.date === day.date)
+          return entry ? entry.hours : 0
+        })
+        return {
+          id: p.id,
+          name: p.name,
+          is_assigned: !p.is_default, // Approximation for UI
+          actual_closed_date: p.actual_closed_date,
+          hours
+        }
       })
-      return {
-        id: p.id,
-        name: p.name,
-        is_assigned: !p.is_default, // Approximation for UI
-        hours
-      }
-    })
   } catch (error) {
+    if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') return
     ElMessage.error('Failed to load data')
+  } finally {
+    if (activeController === controller) {
+      loading.value = false
+      activeController = null
+    }
   }
 }
 
@@ -298,8 +350,8 @@ const saveTimesheet = async () => {
       row.hours.forEach((h, index) => {
         if (h >= 0) {
            const date = weekDays.value[index].date
-           // Skip if day is verified or not editable
-           if (isDayVerified(index) || !isDayEditable(date)) return
+           // Skip if day is verified, not editable, or after project close date
+           if (isDayVerified(index) || !isDayEditable(date) || isProjectClosedOnDate(row, date)) return
 
            // Logic: Save if hours > 0 OR if there was an existing entry (to update/clear it)
            if (h > 0 || timesheets.value.some(t => t.project_id === row.id && t.date === date && t.hours > 0)) {
@@ -358,11 +410,23 @@ const hasTooOldDays = computed(() => {
 
 onMounted(() => {
   fetchLimit()
-  fetchData()
+  if (!route.query.date) {
+    fetchData()
+  }
+})
+
+onUnmounted(() => {
+  if (activeController) {
+    activeController.abort()
+  }
 })
 </script>
 
 <style scoped>
+.loading-bar-track {
+  height: 3px;
+  margin-bottom: 10px;
+}
 .timesheet-header {
   display: flex;
   justify-content: space-between;
@@ -377,11 +441,6 @@ onMounted(() => {
 .week-navigation {
   display: flex;
   align-items: center;
-}
-.week-range {
-  margin: 0 10px;
-  font-weight: bold;
-  font-size: 1.1em;
 }
 
 /* New Header Row Styles */

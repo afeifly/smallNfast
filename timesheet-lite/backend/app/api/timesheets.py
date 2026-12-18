@@ -162,9 +162,17 @@ def upsert_timesheet_logic(session: Session, timesheet: Timesheet, current_user:
     if timesheet.date < cutoff_date and current_user.role not in [Role.ADMIN, Role.TEAM_LEADER]:
         raise HTTPException(status_code=403, detail="Cannot modify timesheets older than 2 weeks")
     
-    # Fetch project name for logging
+    # Fetch project for closed-date validation and logging
     project = session.get(Project, timesheet.project_id)
     project_name = project.name if project else "Unknown"
+
+    if project and project.actual_closed_date and timesheet.date > project.actual_closed_date:
+        existing_hours = sum(e.hours for e in existing_entries)
+        if timesheet.hours > existing_hours:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot log work on closed project '{project_name}' after {project.actual_closed_date}"
+            )
 
     if existing_entries:
         # Update existing
@@ -262,6 +270,13 @@ def batch_create_timesheet(
             updates_by_week[start_of_week] = []
         updates_by_week[start_of_week].append(ts)
         
+    # Pre-fetch referenced projects for closed-date validation
+    project_ids = {ts.project_id for ts in timesheets}
+    projects_map = {
+        p.id: p
+        for p in session.exec(select(Project).where(Project.id.in_(project_ids))).all()
+    }
+
     # Process each week
     final_results = []
     
@@ -336,6 +351,13 @@ def batch_create_timesheet(
             
             if day_type == WorkDayType.OFF and update.hours > existing_hours:
                  raise HTTPException(status_code=400, detail=f"Cannot log work on an off day ({update.date})")
+
+            project = projects_map.get(update.project_id)
+            if project and project.actual_closed_date and update.date > project.actual_closed_date and update.hours > existing_hours:
+                 raise HTTPException(
+                     status_code=400,
+                     detail=f"Cannot log work on closed project '{project.name}' after {project.actual_closed_date} ({update.date})"
+                 )
             
             week_state[key] = update.hours # value from batch overwrites existing
             

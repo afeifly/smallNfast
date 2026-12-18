@@ -254,6 +254,7 @@ def get_pending_approvals(
         select(Timesheet)
         .join(User)
         .where(User.team_leader_id == current_user.id)
+        .where(User.is_deleted == False)
         .where(Timesheet.hours > 0)
         .where(Timesheet.verify == False)
     ).first()

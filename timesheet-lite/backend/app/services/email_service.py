@@ -17,8 +17,13 @@ def check_timesheet_compliance(session: Session):
     start_date = start_of_current_week - timedelta(days=14)
     end_date = start_of_current_week - timedelta(days=3) # Friday of last week
     
-    # Get all non-admin users
-    users = session.exec(select(User).where(User.role != Role.ADMIN, User.is_deleted == False)).all()
+    # Get all active non-admin users (skip departed employees)
+    users = session.exec(
+        select(User)
+        .where(User.role != Role.ADMIN)
+        .where(User.is_deleted == False)
+        .where((User.end_date == None) | (User.end_date >= today))
+    ).all()
     
     incomplete_users = []
     
@@ -29,6 +34,14 @@ def check_timesheet_compliance(session: Session):
         has_incomplete_day = False
         current_check_date = start_date
         while current_check_date <= end_date:
+            # Skip days outside the employee's active employment period
+            if user.start_date and current_check_date < user.start_date:
+                current_check_date += timedelta(days=1)
+                continue
+            if user.end_date and current_check_date > user.end_date:
+                current_check_date += timedelta(days=1)
+                continue
+
             # Check only weekdays (Mon-Fri)
             if current_check_date.weekday() < 5:
                 # Check total hours for this day
@@ -92,8 +105,13 @@ def check_approval_compliance(session: Session):
     start_date = start_of_current_week - timedelta(days=14)
     end_date = start_of_current_week - timedelta(days=3) # Friday of last week
     
-    # Get all Team Leaders
-    team_leaders = session.exec(select(User).where(User.role == Role.TEAM_LEADER, User.is_deleted == False)).all()
+    # Get all active Team Leaders (skip departed TLs)
+    team_leaders = session.exec(
+        select(User)
+        .where(User.role == Role.TEAM_LEADER)
+        .where(User.is_deleted == False)
+        .where((User.end_date == None) | (User.end_date >= today))
+    ).all()
     
     notify_list = []
     
@@ -105,6 +123,7 @@ def check_approval_compliance(session: Session):
             select(Timesheet)
             .join(User)
             .where(User.team_leader_id == tl.id)
+            .where(User.is_deleted == False)
             .where(Timesheet.date >= start_date)
             .where(Timesheet.date <= end_date)
             .where(Timesheet.hours > 0)

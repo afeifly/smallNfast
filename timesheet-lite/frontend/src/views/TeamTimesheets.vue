@@ -1,10 +1,24 @@
 <template>
   <div class="team-timesheets">
     <el-container>
-      <el-aside width="250px">
+      <el-aside width="250px" class="employee-aside">
+        <div class="aside-header">
+          <span class="aside-title">Team Members</span>
+          <el-checkbox v-model="showLeftEmployees" size="small">Show Left</el-checkbox>
+        </div>
         <el-menu :default-active="selectedEmployeeId?.toString()" @select="handleEmployeeSelect">
-          <el-menu-item v-for="emp in employees" :key="emp.id" :index="emp.id.toString()">
-            {{ emp.username }} ({{ emp.full_name || 'No Name' }})
+          <el-menu-item v-for="emp in visibleEmployees" :key="emp.id" :index="emp.id.toString()">
+            <span class="emp-menu-label">
+              <span>{{ emp.username }} ({{ emp.full_name || 'No Name' }})</span>
+              <el-tag
+                v-if="emp.end_date && emp.end_date <= weekDays[6].date"
+                size="small"
+                type="info"
+                style="margin-left: 6px;"
+              >
+                Left
+              </el-tag>
+            </span>
           </el-menu-item>
         </el-menu>
       </el-aside>
@@ -45,7 +59,10 @@
             <div class="days-header">
               <div v-for="(day, index) in weekDays" :key="index" class="day-header-item">
                 <div>{{ day.label }}</div>
-                <div v-if="getExpectedHours(index) < 8" style="font-size: 0.8em; color: #E6A23C; font-weight: bold;">
+                <div v-if="isEmployeeLeftOnDate(day.date)" style="font-size: 0.8em; color: #909399; font-weight: bold;">
+                  (LEFT)
+                </div>
+                <div v-else-if="getExpectedHours(index) < 8" style="font-size: 0.8em; color: #E6A23C; font-weight: bold;">
                   {{ getExpectedHours(index) === 0 ? '(OFF)' : '(HALF)' }}
                 </div>
                 <div :class="['header-total', { 'warning': getDailyTotal(index) > getExpectedHours(index) }]" v-if="getExpectedHours(index) > 0">
@@ -104,8 +121,15 @@ import WeekRangePicker from '../components/WeekRangePicker.vue'
 const authStore = useAuthStore()
 
 const employees = ref([])
+const showLeftEmployees = ref(false)
 const selectedEmployeeId = ref(null)
 const selectedEmployee = computed(() => employees.value.find(e => e.id == selectedEmployeeId.value))
+
+const visibleEmployees = computed(() => {
+  if (showLeftEmployees.value) return employees.value
+  const weekStart = weekDays.value[0].date
+  return employees.value.filter(emp => !emp.end_date || emp.end_date >= weekStart)
+})
 
 const currentDate = ref(dayjs())
 const projects = ref([])
@@ -173,14 +197,14 @@ const fetchEmployees = async () => {
     const myId = authStore.user?.id
     if (myId) {
         employees.value = response.data.filter(u => u.team_leader_id === myId)
-        // Check if previously selected employee is still in list
-        if (selectedEmployeeId.value && !employees.value.find(e => e.id == selectedEmployeeId.value)) {
+        // Check if previously selected employee is still in visible list
+        if (selectedEmployeeId.value && !visibleEmployees.value.find(e => e.id == selectedEmployeeId.value)) {
             selectedEmployeeId.value = null
         }
         
-        // Default select first employee if available and nothing selected
-        if (!selectedEmployeeId.value && employees.value.length > 0) {
-           selectedEmployeeId.value = employees.value[0].id
+        // Default select first visible employee if available and nothing selected
+        if (!selectedEmployeeId.value && visibleEmployees.value.length > 0) {
+           selectedEmployeeId.value = visibleEmployees.value[0].id
            fetchData()
         }
     }
@@ -299,8 +323,15 @@ const isProjectClosedOnDate = (project, dateStr) => {
   return dateStr > project.actual_closed_date
 }
 
+const isEmployeeLeftOnDate = (dateStr) => {
+  const empEnd = selectedEmployee.value?.end_date
+  if (!empEnd) return false
+  return dateStr > empEnd
+}
+
 const getDailyTotal = (dayIndex) => {
   const dateStr = weekDays.value[dayIndex].date
+  if (isEmployeeLeftOnDate(dateStr)) return 0
   if (getExpectedHours(dayIndex) === 0 && !workDays.value[dateStr]) { // simplistic check? Better to check type
      // actually getExpectedHours returns 0 for OFF days
   }
@@ -336,6 +367,7 @@ const getProjectTotal = (project) => {
 
 const getExpectedHours = (dayIndex) => {
   const dateStr = weekDays.value[dayIndex].date
+  if (isEmployeeLeftOnDate(dateStr)) return 0
   const type = workDays.value[dateStr] || 'work'
   
   // Default Sat/Sun to 0 if not specified
@@ -392,7 +424,7 @@ const saveTimesheet = async () => {
     for (const row of projectRows.value) {
       row.hours.forEach((h, index) => {
         const date = weekDays.value[index].date
-        if (isProjectClosedOnDate(row, date)) return
+        if (isProjectClosedOnDate(row, date) || isEmployeeLeftOnDate(date)) return
         const dayTotal = dailyTotals[index].total
         const expected = dailyTotals[index].expected
         
@@ -429,6 +461,20 @@ const saveTimesheet = async () => {
   }
 }
 
+watch(visibleEmployees, (list) => {
+  if (selectedEmployeeId.value && !list.find(e => e.id == selectedEmployeeId.value)) {
+    if (list.length > 0) {
+      selectedEmployeeId.value = list[0].id
+      fetchData()
+    } else {
+      selectedEmployeeId.value = null
+    }
+  } else if (!selectedEmployeeId.value && list.length > 0) {
+    selectedEmployeeId.value = list[0].id
+    fetchData()
+  }
+})
+
 onMounted(() => {
   fetchEmployees()
 })
@@ -443,6 +489,27 @@ onUnmounted(() => {
 <style scoped>
 .team-timesheets {
   height: 100%;
+}
+.employee-aside {
+  border-right: 1px solid #ebeef5;
+}
+.aside-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid #ebeef5;
+}
+.aside-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: #303133;
+}
+.emp-menu-label {
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .timesheet-card {
   margin-bottom: 20px;

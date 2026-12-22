@@ -72,11 +72,11 @@
               <div class="days-container">
                 <div v-for="(day, index) in weekDays" :key="index" class="day-column">
                   <!-- Removed day-label here -->
-                  <div class="slider-wrapper" v-if="getDayType(day.date) !== 'off' && !isProjectClosedOnDate(project, day.date)" :style="{ width: getSliderWidth(index, project.hours[index]) }">
+                  <div class="slider-wrapper" v-if="getDayType(day.date) !== 'off' && (!isProjectClosedOnDate(project, day.date) || project.existingHours[index] > 0)" :style="{ width: getSliderWidth(index, project.hours[index], project) }">
                     <el-slider 
                       v-model="project.hours[index]" 
                       :min="0" 
-                      :max="getMaxHours(index, project.hours[index])" 
+                      :max="getMaxHours(index, project.hours[index], project)" 
                       :step="1" 
                       show-stops
                       :active="false"
@@ -84,7 +84,7 @@
                       @change="handleHoursChange(project.id, day.date, project.hours[index])"
                     />
                   </div>
-                  <div class="hours-display" v-if="getDayType(day.date) !== 'off' && !isProjectClosedOnDate(project, day.date)">{{ project.hours[index] }}h</div>
+                  <div class="hours-display" v-if="getDayType(day.date) !== 'off' && (!isProjectClosedOnDate(project, day.date) || project.existingHours[index] > 0)">{{ project.hours[index] }}h</div>
                 </div>
               </div>
 
@@ -255,13 +255,12 @@ const fetchData = async () => {
 
     timesheets.value = tRes.data
 
-    // Build grid (exclude projects closed before the start of this week)
+    // Build grid (keep projects open during this week or with existing logged hours)
     const weekStart = weekDays.value[0].date
     projectRows.value = projects.value
-      .filter(p => !p.actual_closed_date || p.actual_closed_date >= weekStart)
+      .filter(p => !p.actual_closed_date || p.actual_closed_date >= weekStart || timesheets.value.some(t => t.project_id === p.id && t.hours > 0))
       .map(p => {
         const hours = weekDays.value.map(day => {
-          if (p.actual_closed_date && day.date > p.actual_closed_date) return 0
           const entry = timesheets.value.find(t => t.project_id === p.id && t.date === day.date)
           return entry ? entry.hours : 0
         })
@@ -270,7 +269,8 @@ const fetchData = async () => {
           name: p.name,
           is_assigned: !p.is_default, // Approximation for UI
           actual_closed_date: p.actual_closed_date,
-          hours
+          hours,
+          existingHours: [...hours]
         }
       })
   } catch (error) {
@@ -302,7 +302,7 @@ const getWeeklyTotal = () => {
   }, 0)
 }
 
-const getMaxHours = (dayIndex, currentHours) => {
+const getMaxHours = (dayIndex, currentHours, project) => {
   const dailyTotal = getDailyTotal(dayIndex)
   const otherProjectsTotal = dailyTotal - currentHours
   const date = weekDays.value[dayIndex].date
@@ -313,11 +313,15 @@ const getMaxHours = (dayIndex, currentHours) => {
   if (type === 'half_off') dayLimit = 4
   
   const remainingHours = dayLimit - otherProjectsTotal
-  return Math.max(0, Math.min(remainingHours, dayLimit))
+  const normalMax = Math.max(0, Math.min(remainingHours, dayLimit))
+  if (project && isProjectClosedOnDate(project, date)) {
+    return Math.min(normalMax, project.existingHours[dayIndex])
+  }
+  return normalMax
 }
 
-const getSliderWidth = (dayIndex, currentHours) => {
-  const maxHours = getMaxHours(dayIndex, currentHours)
+const getSliderWidth = (dayIndex, currentHours, project) => {
+  const maxHours = getMaxHours(dayIndex, currentHours, project)
   // Calculate width as percentage of 8 hours
   // If max is 8, width is 100%, if max is 1, width is 12.5%
   const widthPercentage = (maxHours / 8) * 100
@@ -350,8 +354,8 @@ const saveTimesheet = async () => {
       row.hours.forEach((h, index) => {
         if (h >= 0) {
            const date = weekDays.value[index].date
-           // Skip if day is verified, not editable, or after project close date
-           if (isDayVerified(index) || !isDayEditable(date) || isProjectClosedOnDate(row, date)) return
+           // Skip if day is verified or not editable
+           if (isDayVerified(index) || !isDayEditable(date)) return
 
            // Logic: Save if hours > 0 OR if there was an existing entry (to update/clear it)
            if (h > 0 || timesheets.value.some(t => t.project_id === row.id && t.date === date && t.hours > 0)) {

@@ -85,17 +85,17 @@
               </div>
               <div class="days-container">
                 <div v-for="(day, index) in weekDays" :key="index" class="day-column">
-                  <div class="slider-wrapper" v-if="getExpectedHours(index) > 0 && !isProjectClosedOnDate(project, day.date)" :style="{ width: getSliderWidth(index, project.hours[index]) }">
+                  <div class="slider-wrapper" v-if="getExpectedHours(index) > 0 && (!isProjectClosedOnDate(project, day.date) || project.existingHours[index] > 0)" :style="{ width: getSliderWidth(index, project.hours[index], project) }">
                     <el-slider 
                       v-model="project.hours[index]" 
                       :min="0" 
-                      :max="getMaxHours(index, project.hours[index])" 
+                      :max="getMaxHours(index, project.hours[index], project)" 
                       :step="1" 
                       show-stops
                       @change="handleHoursChange(project.id, day.date, project.hours[index])"
                     />
                   </div>
-                  <div class="hours-display" v-if="getExpectedHours(index) > 0 && !isProjectClosedOnDate(project, day.date)">{{ project.hours[index] }}h</div>
+                  <div class="hours-display" v-if="getExpectedHours(index) > 0 && (!isProjectClosedOnDate(project, day.date) || project.existingHours[index] > 0)">{{ project.hours[index] }}h</div>
                 </div>
               </div>
 
@@ -281,10 +281,9 @@ const fetchData = async () => {
 
     const weekStart = weekDays.value[0].date
     projectRows.value = projects.value
-      .filter(p => !p.actual_closed_date || p.actual_closed_date >= weekStart)
+      .filter(p => !p.actual_closed_date || p.actual_closed_date >= weekStart || timesheets.value.some(t => t.project_id === p.id && t.hours > 0))
       .map(p => {
         const hours = weekDays.value.map(day => {
-          if (p.actual_closed_date && day.date > p.actual_closed_date) return 0
           const entry = timesheets.value.find(t => t.project_id === p.id && t.date === day.date)
           return entry ? entry.hours : 0
         })
@@ -292,7 +291,8 @@ const fetchData = async () => {
           id: p.id,
           name: p.name,
           actual_closed_date: p.actual_closed_date,
-          hours
+          hours,
+          existingHours: [...hours]
         }
       })
   } catch (error) {
@@ -388,16 +388,21 @@ const isDayVerified = (dayIndex) => {
   return entry ? entry.verify : false
 }
 
-const getMaxHours = (dayIndex, currentHours) => {
+const getMaxHours = (dayIndex, currentHours, project) => {
   const dailyTotal = getDailyTotal(dayIndex)
   const otherProjectsTotal = dailyTotal - currentHours
   const max = getExpectedHours(dayIndex)
   const remainingHours = max - otherProjectsTotal
-  return Math.max(0, Math.min(remainingHours, max))
+  const normalMax = Math.max(0, Math.min(remainingHours, max))
+  const date = weekDays.value[dayIndex].date
+  if (project && isProjectClosedOnDate(project, date)) {
+    return Math.min(normalMax, project.existingHours[dayIndex])
+  }
+  return normalMax
 }
 
-const getSliderWidth = (dayIndex, currentHours) => {
-  const maxHours = getMaxHours(dayIndex, currentHours)
+const getSliderWidth = (dayIndex, currentHours, project) => {
+  const maxHours = getMaxHours(dayIndex, currentHours, project)
   const widthPercentage = (maxHours / 8) * 100
   return `${widthPercentage}%`
 }
@@ -424,7 +429,7 @@ const saveTimesheet = async () => {
     for (const row of projectRows.value) {
       row.hours.forEach((h, index) => {
         const date = weekDays.value[index].date
-        if (isProjectClosedOnDate(row, date) || isEmployeeLeftOnDate(date)) return
+        if (isEmployeeLeftOnDate(date)) return
         const dayTotal = dailyTotals[index].total
         const expected = dailyTotals[index].expected
         

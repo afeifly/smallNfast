@@ -1,10 +1,17 @@
 from typing import List, Optional
 from datetime import date, timedelta
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select, func
 from app.database import get_session
-from app.models import Timesheet, User, Project, Role
+from app.models import Timesheet, User, Project, Role, WorkDay
 from app.api.deps import get_current_admin_user, get_current_user
+from app.api.timesheets import get_workday_setting_id_for_user
+from app.services.missing_work_service import (
+    aggregate_daily_timesheets,
+    build_available_years,
+    calculate_missing_work_report,
+    clamp_year_date_range,
+)
 
 router = APIRouter()
 
@@ -174,3 +181,80 @@ def get_user_stats(
         "projects_count": custom_projects_count,  # Only custom projects
         "projects": all_projects_data  # All projects for chart
     }
+
+
+def compute_user_missing_work(
+    session: Session,
+    user: User,
+    target_year: int,
+    today: Optional[date] = None,
+):
+    """Query user's workdays and timesheets for target_year and compute missing/unapproved periods."""
+    ref_today = today or date.today()
+    if target_year < 2000 or target_year > ref_today.year + 1:
+        raise HTTPException(status_code=400, detail="Invalid year")
+
+    earliest_ts_date = session.exec(
+        select(func.min(Timesheet.date)).where(Timesheet.user_id == user.id)
+    ).one()
+
+    available_years = build_available_years(
+        today=ref_today,
+        user_start_date=user.start_date,
+        earliest_timesheet_date=earliest_ts_date,
+    )
+
+    eff_start, eff_end = clamp_year_date_range(
+        target_year=target_year,
+        today=ref_today,
+        user_start_date=user.start_date,
+        user_end_date=user.end_date,
+    )
+
+    workday_map = {}
+    daily_logs = {}
+    if eff_start <= eff_end:
+        setting_id = get_workday_setting_id_for_user(session, user.id)
+        workdays = session.exec(
+            select(WorkDay)
+            .where(WorkDay.setting_id == setting_id)
+            .where(WorkDay.date >= eff_start)
+            .where(WorkDay.date <= eff_end)
+        ).all()
+        workday_map = {
+            wd.date: (wd.day_type.value if hasattr(wd.day_type, "value") else wd.day_type)
+            for wd in workdays
+        }
+
+        timesheets = session.exec(
+            select(Timesheet)
+            .where(Timesheet.user_id == user.id)
+            .where(Timesheet.date >= eff_start)
+            .where(Timesheet.date <= eff_end)
+        ).all()
+        daily_logs = aggregate_daily_timesheets(
+            (ts.date, ts.hours, ts.verify) for ts in timesheets
+        )
+
+    return calculate_missing_work_report(
+        target_year=target_year,
+        today=ref_today,
+        workday_map=workday_map,
+        daily_logs=daily_logs,
+        user_start_date=user.start_date,
+        user_end_date=user.end_date,
+        available_years=available_years,
+    )
+
+
+@router.get("/missing_work")
+def get_missing_work(
+    year: Optional[int] = None,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role == Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Admins cannot log work")
+
+    target_year = year if year is not None else date.today().year
+    return compute_user_missing_work(session=session, user=current_user, target_year=target_year)

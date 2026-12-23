@@ -228,11 +228,11 @@ function tsName(d) {
 
 export const CHANNEL_PROFILES = {
   full: [
-    { no: 1, desc: 'Flow', unitIdx: 14, unit: 'm³/h', resolution: 1, sensor: 'SUTO SFAB' },
-    { no: 2, desc: 'Velocity', unitIdx: 10, unit: 'm/s', resolution: 2, sensor: 'SUTO SFAB' },
-    { no: 3, desc: 'Consumption', unitIdx: 24, unit: 'm³', resolution: 0, sensor: 'SUTO SFAB' },
-    { no: 4, desc: 'Temperature', unitIdx: 1, unit: '°C', resolution: 1, sensor: 'SUTO ST550' },
-    { no: 5, desc: 'Pressure', unitIdx: 38, unit: 'bar', resolution: 2, sensor: 'SUTO SP560' },
+    { no: 1, desc: 'Flow', unitIdx: 14, unit: 'm³/h', resolution: 1, sensor: 'SUTO standard' },
+    { no: 2, desc: 'Velocity', unitIdx: 10, unit: 'm/s', resolution: 2, sensor: 'SUTO standard' },
+    { no: 3, desc: 'Consumption', unitIdx: 24, unit: 'm³', resolution: 0, sensor: 'SUTO standard' },
+    { no: 4, desc: 'Temperature', unitIdx: 1, unit: '°C', resolution: 1, sensor: 'SUTO standard' },
+    { no: 5, desc: 'Pressure', unitIdx: 38, unit: 'bar', resolution: 2, sensor: 'SUTO standard' },
     { no: 6, desc: 'Current A', unitIdx: 45, unit: 'A', resolution: 1, sensor: 'SUTO SC3' },
     { no: 7, desc: 'Current B', unitIdx: 45, unit: 'A', resolution: 1, sensor: 'SUTO SC3' },
     { no: 8, desc: 'Current C', unitIdx: 45, unit: 'A', resolution: 1, sensor: 'SUTO SC3' },
@@ -754,7 +754,8 @@ function buildChannelStruct(ch, devName) {
   s.write('', 87);
   s.writeInt32LE(1, 99); // device id
   s.writeInt32LE(1, 103); // sub device id
-  const sensorId = ch.desc === 'Temperature' ? 2
+  const sensorId = ch.sensor === 'SUTO standard' ? 1
+    : ch.desc === 'Temperature' ? 2
     : ch.desc === 'Pressure' ? 3
     : ch.desc === 'Dew Point' ? 5
     : ch.desc.startsWith('Current') ? 4
@@ -820,39 +821,71 @@ export function createDeviceHandler(config) {
     return { name: tsName(new Date(Date.now() - age * 1000)), bytes, size: bytes.length };
   });
 
+  // Coupled compressed-air model (DN40 pipe) so Flow, Velocity, Consumption,
+  // Temperature, and Pressure behave consistently at any timestamp t.
+  const PIPE_AREA_DN40 = Math.PI * 0.02 * 0.02; // ~0.001257 m^2
+  const devDrift = (Math.sin(seed * 1.37) + 1) * 0.5;
+  const qBase = config.serial === 12344321 ? 115.0
+    : config.serial === 12344322 ? 85.0
+    : config.serial === 12344323 ? 165.0
+    : 75.0 + devDrift * 120.0;
+  const flowHarmonics = [
+    { amp: qBase * 0.32, omega: 1 / 2400, phase: seed },
+    { amp: qBase * 0.15, omega: 1 / 180, phase: seed * 1.3 },
+    { amp: 3.0, omega: 1 / 37, phase: seed * 2.1 },
+  ];
+
+  function flowAt(t) {
+    let q = qBase;
+    for (const h of flowHarmonics) {
+      q += h.amp * Math.sin(h.omega * t + h.phase);
+    }
+    return Math.max(20.0, q);
+  }
+
+  function consumptionAt(t) {
+    const t0 = sessions[0].firstSample;
+    let integral = qBase * (t - t0);
+    for (const h of flowHarmonics) {
+      integral -= (h.amp / h.omega) * (Math.cos(h.omega * t + h.phase) - Math.cos(h.omega * t0 + h.phase));
+    }
+    return 184320 + Math.floor(seed * 1200) + integral / 3600;
+  }
+
+  function pressureAt(t, q) {
+    const pBase = config.serial === 12344321 ? 7.05
+      : config.serial === 12344322 ? 7.25
+      : config.serial === 12344323 ? 6.85
+      : 6.8 + devDrift * 0.6;
+    return pBase - 0.004 * (q - qBase) + 0.15 * Math.sin(t / 180 + seed) + 0.03 * Math.sin(t / 41);
+  }
+
+  function temperatureAt(t, q) {
+    const tBase = config.serial === 12344321 ? 31.5
+      : config.serial === 12344322 ? 30.2
+      : config.serial === 12344323 ? 33.4
+      : 29.5 + devDrift * 4.5;
+    return tBase + 0.02 * (q - qBase) + 2.2 * Math.sin(t / 1800 + seed) + 0.15 * Math.sin(t / 331);
+  }
+
   function channelValue(ch, t) {
     const s = seed;
     const drift = ((Math.sin(s * 1.37 + ch.no * 0.7) + 1) * 0.5); // deterministic 0..1 per device/ch
     switch (ch.desc) {
-      case 'Flow': {
-        const base = config.serial === 12344321 ? 118.4
-          : config.serial === 12344322 ? 84.5
-          : config.serial === 12344323 ? 235.0
-          : 75.0 + drift * 180.0;
-        return base + 35 * Math.sin(t / 300 + s) + 4.5 * Math.sin(t / 37 + s * 1.3);
-      }
+      case 'Flow':
+        return flowAt(t);
       case 'Velocity': {
-        const base = config.serial === 12344321 ? 4.12
-          : config.serial === 12344323 ? 14.8
-          : 3.5 + drift * 12.0;
-        return base + 1.15 * Math.sin(t / 300 + s + 0.8) + 0.18 * Math.sin(t / 23);
+        const q = flowAt(t);
+        const p = pressureAt(t, q);
+        const temp = temperatureAt(t, q);
+        return ((q / 3600) / PIPE_AREA_DN40) * (1.013 / (p + 1.013)) * ((temp + 273.15) / 293.15);
       }
       case 'Consumption':
-        return 184320 + Math.floor(s * 1200) + (t - sessions[0].firstSample) * 0.0327;
-      case 'Temperature': {
-        const base = config.serial === 12344321 ? 23.5
-          : config.serial === 12344322 ? 21.2
-          : config.serial === 12344323 ? 26.8
-          : 19.5 + drift * 9.0;
-        return base + 2.5 * Math.sin(t / 1800 + s) + 0.3 * Math.sin(t / 331);
-      }
-      case 'Pressure': {
-        const base = config.serial === 12344321 ? 6.75
-          : config.serial === 12344322 ? 7.35
-          : config.serial === 12344323 ? 6.15
-          : 5.8 + drift * 2.2;
-        return base + 0.45 * Math.sin(t / 600 + s + 2.1) + 0.05 * Math.sin(t / 53);
-      }
+        return consumptionAt(t);
+      case 'Temperature':
+        return temperatureAt(t, flowAt(t));
+      case 'Pressure':
+        return pressureAt(t, flowAt(t));
       case 'Dew Point':
         return (-46.0 + drift * 10.0) + 4.5 * Math.sin(t / 900 + s);
       case 'Current A':

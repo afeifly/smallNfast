@@ -590,8 +590,9 @@ export function upsertDeviceList(existingDevices = [], newDevices = []) {
         });
       });
 
-      // Map new sensors and preserve existing channel IDs if matched
+      // Map new sensors and preserve existing channel IDs (and user-created virtual channels)
       const mergedSensors = (newDev.sensors || []).map((newSens, sIdx) => {
+        const existingSens = existing.sensors?.[sIdx];
         const mergedChannels = (newSens.channels || []).map((newCh, chIdx) => {
           const matchedCh =
             (newCh.channel_id !== undefined && existingChannelsMap.get(`id_${newCh.channel_id}`)) ||
@@ -608,10 +609,13 @@ export function upsertDeviceList(existingDevices = [], newDevices = []) {
           };
         });
 
+        // Preserve any virtual channels previously added to this sensor
+        const existingVirtuals = (existingSens?.channels || []).filter(c => c && c.isVirtual);
+
         return {
           ...newSens,
-          id: existing.sensors?.[sIdx]?.id || newSens.id,
-          channels: mergedChannels
+          id: existingSens?.id || newSens.id,
+          channels: [...mergedChannels, ...existingVirtuals]
         };
       });
 

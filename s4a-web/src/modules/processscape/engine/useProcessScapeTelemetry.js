@@ -183,15 +183,26 @@ export function useProcessScapeTelemetry({
 
           let liveItem = null;
 
+          // 0. Virtual channels have globally unique IDs (vch_...) and no hardware device/port
+          if (ch.isVirtual) {
+            liveItem = byId.get(String(ch.id)) ||
+              byId.get(chKey) ||
+              byName.get(chRawNameKey) ||
+              byName.get(chNameKey) ||
+              byName.get(chDisplayKey);
+          }
+
           // 1. Try matching with strict hardware instance scoping first (prevents channel cross-talk between multi-devices)
-          for (const ik of targetInstanceKeys) {
+          if (!liveItem) {
+            for (const ik of targetInstanceKeys) {
             const k = String(ik).toLowerCase();
             liveItem = byDevId.get(`${k}_${chKey}`) ||
               byDevId.get(`${k}_${ch.channel_id}`) ||
               byName.get(`${k}_${chRawNameKey}`) ||
               byName.get(`${k}_${chNameKey}`) ||
               byName.get(`${k}_${chDisplayKey}`);
-            if (liveItem) break;
+              if (liveItem) break;
+            }
           }
 
           // Fallback to model name only if NO instance keys exist and there are no multiple live devices
@@ -253,7 +264,7 @@ export function useProcessScapeTelemetry({
                   (candSerial && chSerial && candSerial === chSerial) ||
                   (candId && chId && candId === chId);
 
-                if (hasInstanceMatch) {
+                if (hasInstanceMatch || candidate.isVirtual) {
                   liveItem = candidate;
                 } else if (!hasMultipleLiveDevices) {
                   // Only single device transmitting telemetry (e.g. connected BLE/USB sensor)

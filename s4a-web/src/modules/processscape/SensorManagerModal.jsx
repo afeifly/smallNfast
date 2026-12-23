@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import intl from 'react-intl-universal';
 import './SensorManagerModal.css';
 import DeviceConnectModal from '../../components/DeviceConnectModal';
+import VirtualChannelModal from './VirtualChannelModal';
 import TauriSutoAPI from '../../api/TauriSutoAPI';
 import {
   getLocations,
@@ -17,6 +18,7 @@ import {
 } from './engine/sensorManagerStorage';
 import { getAllScapes, createNewScape, getActiveScapeId, setActiveScapeId } from './engine/scapeStorage';
 import { setChannelAlarmConfig, clearActiveAlarmForChannel, ALARM_RULE_TYPES } from './engine/alarmEngine';
+import { findDependentVirtualChannels, resetTotalizerState } from './engine/virtualChannelEngine';
 
 export default function SensorManagerModal({
   isOpen,
@@ -44,6 +46,103 @@ export default function SensorManagerModal({
   const [pendingDeleteDevice, setPendingDeleteDevice] = useState(null);
   const [deletingDeviceProgress, setDeletingDeviceProgress] = useState(null);
   const [editingAlarm, setEditingAlarm] = useState(null);
+  const [showVirtualModal, setShowVirtualModal] = useState(false);
+
+  const handleSaveVirtualChannel = useCallback(({
+    targetLocId,
+    targetMpId,
+    editingChannelId,
+    name,
+    unit,
+    resolution,
+    virtualConfig,
+  }) => {
+    const newChId = editingChannelId || `vch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    if (editingChannelId) {
+      resetTotalizerState(editingChannelId);
+    }
+
+    setLocations((prevLocs) => {
+      const nextLocs = prevLocs.map((loc) => {
+        if (loc.id !== targetLocId) return loc;
+        return {
+          ...loc,
+          measurementPoints: (loc.measurementPoints || []).map((mp) => {
+            if (mp.id !== targetMpId) return mp;
+            const existingChannels = mp.channels || [];
+            if (editingChannelId) {
+              return {
+                ...mp,
+                channels: existingChannels.map((c) =>
+                  String(c.id) === String(editingChannelId)
+                    ? { ...c, name, displayName: name, unit, resolution, isVirtual: true, virtualConfig }
+                    : c
+                ),
+              };
+            }
+            const newVirtualChannel = {
+              id: newChId,
+              channel_id: newChId,
+              channelId: newChId,
+              name,
+              displayName: name,
+              unit,
+              resolution,
+              device: loc.name || 'Virtual',
+              sensorName: mp.name || 'Measurement Point',
+              isVirtual: true,
+              virtualConfig,
+            };
+            return {
+              ...mp,
+              channels: [...existingChannels, newVirtualChannel],
+            };
+          }),
+        };
+      });
+      saveLocations(nextLocs);
+      return nextLocs;
+    });
+
+    return newChId;
+  }, []);
+
+  const handleDeleteVirtualChannel = useCallback((locId, mpId, ch) => {
+    const dependents = findDependentVirtualChannels(ch.id, devices, ch.id, locations);
+    if (dependents.length > 0) {
+      const names = dependents.map((d) => d.channel.name).join(', ');
+      if (window.showAppNotification) {
+        window.showAppNotification(
+          intl.get('PS_VIRTUAL_CH_IN_USE_TITLE') || 'Cannot Remove Virtual Channel',
+          intl.get('PS_VIRTUAL_CH_IN_USE_MSG', { names }) || `Referenced by another virtual channel: ${names}`,
+          'warning'
+        );
+      }
+      return false;
+    }
+
+    resetTotalizerState(ch.id);
+
+    setLocations((prevLocs) => {
+      const nextLocs = prevLocs.map((loc) => {
+        if (loc.id !== locId) return loc;
+        return {
+          ...loc,
+          measurementPoints: (loc.measurementPoints || []).map((mp) => {
+            if (mp.id !== mpId) return mp;
+            return {
+              ...mp,
+              channels: (mp.channels || []).filter((c) => String(c.id) !== String(ch.id)),
+            };
+          }),
+        };
+      });
+      saveLocations(nextLocs);
+      return nextLocs;
+    });
+    return true;
+  }, [devices, locations]);
 
   // Set of channel keys assigned anywhere across all locations (guarantees channel exclusivity per device & channel)
   const assignedChannelIdSet = useMemo(() => {
@@ -1964,7 +2063,9 @@ export default function SensorManagerModal({
                                               mBScalingLo: ch.mBScalingLo ?? ch.y0,
                                               mBScalingHi: ch.mBScalingHi ?? ch.y1,
                                               displayScaling: ch.displayScaling ?? true,
-                                              isSuto: ch.isSuto
+                                              isSuto: ch.isSuto,
+                                              isVirtual: ch.isVirtual,
+                                              virtualConfig: ch.virtualConfig
                                             });
                                           }}
                                           onDragEnd={handleEndDrag}
@@ -1974,6 +2075,11 @@ export default function SensorManagerModal({
                                             <span className="ps-sm-ch-drag-handle">{assigned && !readOnly ? '🔒' : '⋮⋮'}</span>
                                             <span className="ps-sm-ch-name">{ch.name}</span>
                                             {ch.unit && <span className="ps-sm-ch-unit">{ch.unit}</span>}
+                                            {ch.isVirtual && (
+                                              <span className="ps-sm-ch-unit" style={{ background: 'rgba(0, 172, 134, 0.14)', color: '#00896b', border: '1px solid rgba(0, 172, 134, 0.3)', fontSize: '9.5px', fontWeight: 700 }}>
+                                                VIRTUAL
+                                              </span>
+                                            )}
                                             {ch.mBValueAddr !== undefined && (
                                               <span className="ps-sm-ch-unit" style={{ background: '#f0fdf4', color: '#166534', border: '1px solid #bbf7d0', fontSize: '9.5px', fontFamily: 'monospace' }}>
                                                 Reg 0x{ch.mBValueAddr.toString(16).toUpperCase().padStart(4, '0')}
@@ -2090,11 +2196,6 @@ export default function SensorManagerModal({
                               disabled={loadingDevices || readOnly}
                               title={readOnly ? (intl.get('PS_SENSOR_LOC_NAME_READONLY') || "Location name is read-only during recording") : (intl.get('PS_SENSOR_LOC_NAME_EDIT_TOOLTIP') || "Click to edit location name")}
                             />
-                            {isActiveTarget && (
-                              <span className="ps-sm-loc-active-pill" title={intl.get('PS_SENSOR_ACTIVE_LOC_TOOLTIP') || "Active location"}>
-                                ● {intl.get('PS_SENSOR_ACTIVE_BADGE') || 'Active'}
-                              </span>
-                            )}
                           </div>
 
                           <div className="ps-sm-loc-match-row">
@@ -2293,6 +2394,14 @@ export default function SensorManagerModal({
                                             </span>
                                           </div>
                                           <div className="ps-sm-tag-right">
+                                            {ch.isVirtual && (
+                                              <span
+                                                className="ps-sm-ch-virtual-badge"
+                                                title={intl.get('PS_VIRTUAL_CH_BADGE_TOOLTIP') || 'Virtual Channel'}
+                                              >
+                                                V
+                                              </span>
+                                            )}
                                             <span className="ps-sm-tag-val">--.-</span>
                                             {ch.unit && <span className="ps-sm-ch-unit">{ch.unit}</span>}
                                             <button
@@ -2372,6 +2481,15 @@ export default function SensorManagerModal({
                 <>
                   <button
                     type="button"
+                    className="ps-sm-btn ps-sm-footer-virtual-btn"
+                    onClick={() => setShowVirtualModal(true)}
+                    disabled={loadingDevices || totalMps === 0}
+                    title={intl.get('PS_VIRTUAL_CH_MGR_TOOLTIP') || 'Manage virtual channels calculated from existing channels'}
+                  >
+                    {intl.get('PS_VIRTUAL_CH_MGR_BTN') || 'Virtual Channels'}
+                  </button>
+                  <button
+                    type="button"
                     className="ps-sm-btn ps-sm-footer-cancel-btn"
                     onClick={onClose}
                     disabled={loadingDevices}
@@ -2403,6 +2521,16 @@ export default function SensorManagerModal({
         initialTab={connectInitialTab}
         initialMode={connectInitialMode}
         singleDeviceMode={false}
+      />
+
+      {/* Virtual Channels Manager Modal */}
+      <VirtualChannelModal
+        isOpen={showVirtualModal}
+        onClose={() => setShowVirtualModal(false)}
+        devices={devices}
+        locations={locations}
+        onSave={handleSaveVirtualChannel}
+        onDelete={handleDeleteVirtualChannel}
       />
 
       {/* Device Delete Confirmation & Active Channel Warning Dialog */}

@@ -891,22 +891,6 @@
   background: rgba(0, 172, 134, 0.05);
 }
 
-.ps-sm-loc-active-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #00ac86;
-  background: rgba(0, 172, 134, 0.12);
-  border: 1px solid rgba(0, 172, 134, 0.3);
-  border-radius: 10px;
-  padding: 1px 7px;
-  margin-left: 6px;
-  white-space: nowrap;
-  user-select: none;
-}
-
 .ps-sm-loc-top {
   display: flex;
   align-items: center;
@@ -1391,12 +1375,42 @@
   gap: 8px;
 }
 
+.ps-sm-ch-virtual-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(0, 172, 134, 0.14);
+  color: #00896b;
+  border: 1px solid rgba(0, 172, 134, 0.35);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.theme-dark .ps-sm-ch-virtual-badge {
+  background: rgba(0, 172, 134, 0.22);
+  color: #34d399;
+}
+
+.ps-sm-footer-virtual-btn,
 .ps-sm-footer-cancel-btn {
   background: #ffffff;
   border-color: #cbd5e1;
   color: #475569;
 }
 
+.ps-sm-footer-virtual-btn:hover:not(:disabled),
+.ps-sm-footer-cancel-btn:hover:not(:disabled) {
+  background: #f8fafc;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+
+.theme-dark .ps-sm-footer-virtual-btn,
 .theme-dark .ps-sm-footer-cancel-btn {
   background: #1e293b;
   border-color: #475569;

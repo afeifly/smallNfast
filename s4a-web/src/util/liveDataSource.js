@@ -14,6 +14,10 @@
  */
 
 import TauriSutoAPI from '../api/TauriSutoAPI';
+import {
+  evaluateVirtualChannels,
+  expandDemandedChannelsWithVirtualSources,
+} from '../modules/processscape/engine/virtualChannelEngine';
 
 export const POLL_INTERVAL_MS = 1500;
 
@@ -141,9 +145,11 @@ async function poll() {
   inFlight = true;
   pendingRefresh = false;
   try {
-    const demanded = getDemandedChannels();
+    const rawDemanded = getDemandedChannels();
+    const demanded = expandDemandedChannelsWithVirtualSources(rawDemanded);
     const res = await TauriSutoAPI.getMeasurementData(null, { demandedChannels: demanded });
-    dispatch(res);
+    const enriched = evaluateVirtualChannels(res);
+    dispatch(enriched);
   } catch (e) {
     console.warn('[LiveDataSource] poll failed:', e);
   } finally {

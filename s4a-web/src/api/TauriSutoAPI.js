@@ -2213,6 +2213,17 @@ export const TauriSutoAPI = {
     return await invoke('suto_send_raw', { addr, data });
   },
 
+  /** Query latest RSSI (in dBm) for the active native BLE peripheral, or null if unavailable */
+  async getBleRssi() {
+    if (!hasTauri()) return null;
+    try {
+      const rssi = await invoke('suto_ble_get_rssi');
+      return typeof rssi === 'number' && Number.isFinite(rssi) ? rssi : null;
+    } catch {
+      return null;
+    }
+  },
+
   /** Clear in-memory chart history */
   clearHistory() {
     historyBuffer.clear();

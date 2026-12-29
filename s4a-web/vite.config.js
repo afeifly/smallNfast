@@ -46,6 +46,9 @@ export default defineConfig(({ mode }) => {
       host: true,
       allowedHosts: true
     },
+    preview: {
+      allowedHosts: true
+    },
     test: {
       environment: 'jsdom',
       setupFiles: './src/setupTests.js',

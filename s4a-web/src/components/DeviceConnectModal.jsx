@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import intl from 'react-intl-universal';
 import TauriSutoAPI from '../api/TauriSutoAPI';
 import BleSutoAPI from '../api/BleSutoAPI';
-import { checkIsNative, checkIsLanBridge, isMobile } from '../util/platform';
+import { checkIsNative, checkIsLanBridge, checkIsDesktop, isMobile } from '../util/platform';
+import BleTestDialog from '../modules/onlineview/BleTestDialog';
 import { getBrandConfig } from '../util/brand';
 import {
   getDefaultSubnet,
@@ -94,6 +95,7 @@ export default function DeviceConnectModal({
 
   const [showAllBle, setShowAllBle] = useState(false);
   const [bleDevices, setBleDevices] = useState([]);
+  const [bleTestDevice, setBleTestDevice] = useState(null);
   const [scanningBle, setScanningBle] = useState(false);
   const [hasScannedBle, setHasScannedBle] = useState(false);
 
@@ -618,6 +620,22 @@ export default function DeviceConnectModal({
 
   if (!isOpen) return null;
 
+  if (bleTestDevice) {
+    return (
+      <BleTestDialog
+        deviceInfo={bleTestDevice}
+        onClose={async () => {
+          setBleTestDevice(null);
+          try {
+            await TauriSutoAPI.disconnect();
+          } catch {
+            // Ignore disconnect cleanup error
+          }
+        }}
+      />
+    );
+  }
+
   const handleOpenDownloadDialog = () => {
     if (typeof onOpenDownloadModal === 'function') {
       onOpenDownloadModal();
@@ -824,8 +842,8 @@ export default function DeviceConnectModal({
     }
   };
 
-  const handleConnectBleDevice = async (dev) => {
-    TauriSutoAPI.logClientEvent('INFO', 'DEVICE', `Connect requested: BLE ${dev ? (dev.name || dev.id) : 'unknown'}`);
+  const handleConnectBleDevice = async (dev, openTestDialog = false) => {
+    TauriSutoAPI.logClientEvent('INFO', 'DEVICE', `Connect requested: BLE ${dev ? (dev.name || dev.id) : 'unknown'}${openTestDialog ? ' (BLE Test Dialog)' : ''}`);
     setLoading(true);
     setError(null);
     try {
@@ -833,6 +851,10 @@ export default function DeviceConnectModal({
         await TauriSutoAPI.disconnect();
       }
       const conn = await TauriSutoAPI.connectBle({ deviceId: dev.id, name: dev.name });
+      if (openTestDialog) {
+        setBleTestDevice({ ...conn, bleDeviceId: dev.id, deviceId: dev.id, name: dev.name });
+        return;
+      }
       onConnected({ ...conn, activeTab: 'ble', transport: 'BLE' });
       onClose();
     } catch (err) {
@@ -1576,7 +1598,7 @@ export default function DeviceConnectModal({
                           )}
                           <button
                             className="ble-card-connect-btn"
-                            onClick={() => handleConnectBleDevice(dev)}
+                            onClick={(e) => handleConnectBleDevice(dev, Boolean(e.shiftKey && checkIsDesktop()))}
                             disabled={loading || scanningBle}
                           >
                             {intl.get('DEV_CONNECT') || 'Connect'}

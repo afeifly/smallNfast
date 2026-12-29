@@ -156,6 +156,7 @@ pub struct SutoState {
     pub readout_cancelled: std::sync::atomic::AtomicBool,
     pub last_logger_access_code: Mutex<Option<[u8; 2]>>,
     pub last_logger_finished_at: Mutex<Option<std::time::Instant>>,
+    pub last_ble_device_id: Mutex<Option<String>>,
 }
 
 impl SutoState {
@@ -173,6 +174,7 @@ impl SutoState {
             readout_cancelled: std::sync::atomic::AtomicBool::new(false),
             last_logger_access_code: Mutex::new(None),
             last_logger_finished_at: Mutex::new(None),
+            last_ble_device_id: Mutex::new(None),
         }
     }
 }
@@ -471,9 +473,24 @@ pub async fn suto_connect_ble(
 
         let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
         *health_lock = PollHealthState::default();
+
+        let mut ble_id_lock = state.last_ble_device_id.lock().unwrap_or_else(|p| p.into_inner());
+        *ble_id_lock = Some(device_id);
     }
 
     Ok(active_addr)
+}
+
+#[tauri::command]
+pub async fn suto_ble_get_rssi(state: State<'_, SutoState>) -> Result<Option<i16>, String> {
+    let device_id = {
+        let ble_id_lock = state.last_ble_device_id.lock().unwrap_or_else(|p| p.into_inner());
+        ble_id_lock.clone()
+    };
+    let Some(id) = device_id else {
+        return Ok(None);
+    };
+    driver_ble::get_peripheral_rssi(&id).await
 }
 
 fn identify_ble_device(transport: &mut dyn SutoTransport) -> Result<(u8, DeviceInfo), String> {
@@ -563,6 +580,8 @@ pub async fn suto_disconnect(state: State<'_, SutoState>) -> Result<(), String> 
     *cache_lock = None;
     let mut health_lock = state.single_poll_health.lock().unwrap_or_else(|p| p.into_inner());
     *health_lock = PollHealthState::default();
+    let mut ble_id_lock = state.last_ble_device_id.lock().unwrap_or_else(|p| p.into_inner());
+    *ble_id_lock = None;
     log_event("INFO", "SUTO_IPC", "Device disconnected successfully", None);
     Ok(())
 }

@@ -621,3 +621,23 @@ impl SutoTransport for BleTransport {
         }
     }
 }
+
+/// Query the latest cached RSSI (in dBm) for a BLE peripheral by ID or local name.
+pub async fn get_peripheral_rssi(device_id: &str) -> Result<Option<i16>, String> {
+    let adapter = get_shared_adapter().await?;
+    let peripherals = adapter
+        .peripherals()
+        .await
+        .map_err(|e| format!("Failed to list BLE peripherals: {}", e))?;
+    for p in peripherals {
+        let id_match = p.id().to_string() == device_id;
+        if let Ok(Some(props)) = p.properties().await {
+            if id_match || props.local_name.as_deref() == Some(device_id) {
+                return Ok(props.rssi);
+            }
+        } else if id_match {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}

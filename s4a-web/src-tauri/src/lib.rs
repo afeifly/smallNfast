@@ -23,6 +23,7 @@ pub fn run() {
             suto::suto_discover_ethernet_broadcast,
             suto::suto_list_ble_devices,
             suto::suto_connect_ble,
+            suto::suto_ble_get_rssi,
             suto::suto_disconnect,
             suto::suto_get_channels,
             suto::suto_get_values,

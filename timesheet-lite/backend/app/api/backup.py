@@ -1,9 +1,17 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from typing import List
 import os
 from pydantic import BaseModel
 from app.api.deps import get_current_admin_user
-from app.services.backup_service import backup_database, restore_database, verify_super_code, BACKUP_DIR
+from app.services.backup_service import (
+    backup_database,
+    restore_database,
+    verify_super_code,
+    resolve_backup_path,
+    save_uploaded_backup,
+    BACKUP_DIR,
+)
 from app.models import User
 
 router = APIRouter()
@@ -43,6 +51,46 @@ def run_manual_backup(current_user: User = Depends(get_current_admin_user)):
         return {"message": "Backup created successfully", "path": path}
     raise HTTPException(status_code=500, detail="Backup failed")
 
+@router.get("/{filename}/download")
+def download_backup(
+    filename: str,
+    current_user: User = Depends(get_current_admin_user)
+):
+    """Download a backup file."""
+    try:
+        backup_path = resolve_backup_path(filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if not os.path.isfile(backup_path):
+        raise HTTPException(status_code=404, detail="Backup file not found")
+
+    return FileResponse(
+        path=backup_path,
+        filename=os.path.basename(backup_path),
+        media_type="application/x-sqlite3",
+    )
+
+@router.post("/upload", status_code=201)
+async def upload_backup(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_admin_user)
+):
+    """Upload a .sqlite backup file for reuse or restore."""
+    try:
+        saved_filename, size = save_uploaded_backup(file.file, file.filename or "")
+        return {
+            "message": "Backup uploaded successfully",
+            "filename": saved_filename,
+            "size": size,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        await file.close()
+
 @router.post("/restore")
 def restore_backup(
     request: RestoreRequest,
@@ -56,6 +104,8 @@ def restore_backup(
     try:
         restore_database(request.filename)
         return {"message": "Database restored successfully. Please restart the backend server to ensure consistence."}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Backup file not found")
     except Exception as e:

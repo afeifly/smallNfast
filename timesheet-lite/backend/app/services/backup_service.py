@@ -1,5 +1,8 @@
 import shutil
 import os
+import re
+import sqlite3
+import tempfile
 from datetime import datetime, timedelta, date
 import logging
 from app.core.config import settings
@@ -13,10 +16,29 @@ logger = logging.getLogger(__name__)
 
 BACKUP_DIR = "backups"
 DB_FILE = "database.db"
+SQLITE_HEADER = b"SQLite format 3\x00"
+
 
 def ensure_backup_dir():
     if not os.path.exists(BACKUP_DIR):
         os.makedirs(BACKUP_DIR)
+
+
+def resolve_backup_path(filename: str) -> str:
+    """Validates a backup filename and returns its canonical path inside BACKUP_DIR."""
+    if not filename or filename in (".", ".."):
+        raise ValueError("Invalid backup filename")
+    if os.path.basename(filename) != filename or "/" in filename or "\\" in filename:
+        raise ValueError("Invalid backup filename")
+    if not filename.endswith(".sqlite"):
+        raise ValueError("Backup file must have a .sqlite extension")
+
+    ensure_backup_dir()
+    backup_root = os.path.realpath(BACKUP_DIR)
+    candidate = os.path.realpath(os.path.join(BACKUP_DIR, filename))
+    if not candidate.startswith(backup_root + os.sep):
+        raise ValueError("Invalid backup path")
+    return candidate
 
 def backup_database():
     """Creates a timestamped copy of the database."""
@@ -100,9 +122,78 @@ def verify_super_code(super_code: str, admin_hash: str) -> bool:
         logger.error(f"Super code verification error: {e}")
         return False
 
+def save_uploaded_backup(file_obj, original_filename: str) -> tuple[str, int]:
+    """Validates and saves an uploaded SQLite backup file into BACKUP_DIR."""
+    base_name = os.path.basename(original_filename or "")
+    if not base_name.lower().endswith(".sqlite"):
+        raise ValueError("Only .sqlite backup files are supported")
+
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", base_name[:-7]).strip("._")
+    if not stem:
+        stem = "uploaded_backup"
+
+    ensure_backup_dir()
+    temp_path = None
+    total_size = 0
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=BACKUP_DIR, prefix=".tmp_upload_", suffix=".sqlite", delete=False
+        ) as tmp:
+            temp_path = tmp.name
+            while True:
+                chunk = file_obj.read(64 * 1024)
+                if not chunk:
+                    break
+                tmp.write(chunk)
+                total_size += len(chunk)
+
+        if total_size < 100:
+            raise ValueError("Uploaded file is empty or not a valid SQLite database")
+
+        with open(temp_path, "rb") as f:
+            header = f.read(16)
+        if header != SQLITE_HEADER:
+            raise ValueError("Invalid SQLite database file")
+
+        conn = sqlite3.connect(temp_path)
+        try:
+            check_row = conn.execute("PRAGMA quick_check;").fetchone()
+            if not check_row or check_row[0] != "ok":
+                raise ValueError("Uploaded SQLite file failed integrity check")
+            conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table';").fetchone()
+        finally:
+            conn.close()
+
+        candidate_name = f"{stem}.sqlite"
+        dest_path = resolve_backup_path(candidate_name)
+        if os.path.exists(dest_path):
+            timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            candidate_name = f"{stem}_{timestamp}.sqlite"
+            dest_path = resolve_backup_path(candidate_name)
+            counter = 1
+            while os.path.exists(dest_path):
+                candidate_name = f"{stem}_{timestamp}_{counter}.sqlite"
+                dest_path = resolve_backup_path(candidate_name)
+                counter += 1
+
+        os.replace(temp_path, dest_path)
+        temp_path = None
+        logger.info(f"Uploaded backup saved as {candidate_name} ({total_size} bytes)")
+        return candidate_name, total_size
+    except sqlite3.DatabaseError as e:
+        raise ValueError(f"Invalid SQLite database file: {e}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
 def restore_database(filename: str):
     """Restores the database from a backup file."""
-    backup_path = os.path.join(BACKUP_DIR, filename)
+    backup_path = resolve_backup_path(filename)
     if not os.path.exists(backup_path):
         raise FileNotFoundError(f"Backup file {filename} not found")
         

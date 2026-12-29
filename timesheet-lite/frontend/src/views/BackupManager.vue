@@ -3,6 +3,15 @@
     <h2>Backup Manager</h2>
     <div class="actions">
       <el-button type="primary" @click="runBackup" :loading="backingUp">Run Manual Backup</el-button>
+      <el-upload
+        :show-file-list="false"
+        accept=".sqlite"
+        :before-upload="beforeUpload"
+        :http-request="uploadBackup"
+        :disabled="uploading"
+      >
+        <el-button type="success" :loading="uploading">Upload Backup</el-button>
+      </el-upload>
       <el-button @click="fetchBackups">Refresh</el-button>
     </div>
     
@@ -18,9 +27,20 @@
           {{ formatDate(scope.row.created_at) }}
         </template>
       </el-table-column>
-      <el-table-column label="Actions" width="150" align="center">
+      <el-table-column label="Actions" width="220" align="center">
         <template #default="scope">
-          <el-button type="danger" size="small" @click="promptRestore(scope.row)">Restore</el-button>
+          <div class="table-actions">
+            <el-button
+              type="primary"
+              size="small"
+              plain
+              @click="downloadBackup(scope.row)"
+              :loading="downloadingFilename === scope.row.filename"
+            >
+              Download
+            </el-button>
+            <el-button type="danger" size="small" @click="promptRestore(scope.row)">Restore</el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
@@ -64,6 +84,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 const backups = ref([])
 const loading = ref(false)
 const backingUp = ref(false)
+const uploading = ref(false)
+const downloadingFilename = ref('')
 const restoring = ref(false)
 const restoreDialogVisible = ref(false)
 const superCode = ref('')
@@ -91,6 +113,64 @@ const runBackup = async () => {
     ElMessage.error('Backup failed')
   } finally {
     backingUp.value = false
+  }
+}
+
+const beforeUpload = (file) => {
+  if (!file.name.toLowerCase().endsWith('.sqlite')) {
+    ElMessage.error('Only .sqlite backup files are allowed')
+    return false
+  }
+  return true
+}
+
+const uploadBackup = async ({ file }) => {
+  uploading.value = true
+  try {
+    const formData = new FormData()
+    formData.append('file', file)
+    const response = await api.post('/backups/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    })
+    const savedName = response.data?.filename
+    ElMessage.success(savedName ? `Backup uploaded as ${savedName}` : 'Backup uploaded successfully')
+    await fetchBackups()
+  } catch (error) {
+    const msg = error.response?.data?.detail || 'Failed to upload backup'
+    ElMessage.error(msg)
+  } finally {
+    uploading.value = false
+  }
+}
+
+const downloadBackup = async (backup) => {
+  downloadingFilename.value = backup.filename
+  try {
+    const response = await api.get(`/backups/${encodeURIComponent(backup.filename)}/download`, {
+      responseType: 'blob'
+    })
+    const url = window.URL.createObjectURL(new Blob([response.data]))
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', backup.filename)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(url)
+  } catch (error) {
+    let msg = 'Failed to download backup'
+    if (error.response?.data instanceof Blob) {
+      try {
+        const text = await error.response.data.text()
+        const parsed = JSON.parse(text)
+        if (parsed?.detail) msg = parsed.detail
+      } catch {
+        // Ignore parse error and use fallback message
+      }
+    }
+    ElMessage.error(msg)
+  } finally {
+    downloadingFilename.value = ''
   }
 }
 
@@ -139,7 +219,13 @@ onMounted(() => {
 }
 .actions {
   display: flex;
+  align-items: center;
   gap: 10px;
+}
+.table-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
 }
 .restore-warning {
   margin-bottom: 20px;

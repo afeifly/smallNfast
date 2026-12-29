@@ -176,7 +176,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch, computed } from 'vue'
+import { ref, onMounted, watch, computed, h } from 'vue'
 import api from '../api/axios'
 import { useAuthStore } from '../stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -303,7 +303,39 @@ const toggleDayStatus = async (dateStr) => {
     }
   }
 
+  const willBecomeOff = nextType === 'off' || (nextType === 'delete' && isWeekend)
+
   try {
+    if (willBecomeOff) {
+      const affectedRes = await api.get(`/workdays/${selectedProfileId.value}/${dateStr}/affected-timesheets`)
+      const affectedUsers = affectedRes.data || []
+      if (affectedUsers.length > 0) {
+        try {
+          await ElMessageBox.confirm(
+            h('div', [
+              h('p', { style: 'margin: 0 0 8px 0;' }, `Setting ${dateStr} to OFF will permanently delete logged work for the following user(s):`),
+              h(
+                'ul',
+                { style: 'margin: 0; padding-left: 18px; max-height: 200px; overflow-y: auto;' },
+                affectedUsers.map((u) => {
+                  const displayName = u.full_name ? `${u.full_name} (${u.username})` : u.username
+                  return h('li', `${displayName}: ${u.hours}h`)
+                })
+              )
+            ]),
+            'Warning: Existing Work Will Be Deleted',
+            {
+              confirmButtonText: 'Delete Work & Set OFF',
+              cancelButtonText: 'Cancel',
+              type: 'warning'
+            }
+          )
+        } catch {
+          return
+        }
+      }
+    }
+
     if (nextType === 'delete') {
          await api.delete(`/workdays/${selectedProfileId.value}/${dateStr}`)
          const newMap = { ...workDays.value }

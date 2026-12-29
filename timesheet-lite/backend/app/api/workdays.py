@@ -8,8 +8,19 @@ from datetime import date
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session, select, func
+from sqlalchemy import or_
 from app.database import get_session
-from app.models import WorkDay, WorkDayType, Role, User, WorkDaySetting, WorkDaySettingUserLink, CostCenter
+from app.models import (
+    WorkDay,
+    WorkDayType,
+    Role,
+    User,
+    WorkDaySetting,
+    WorkDaySettingUserLink,
+    CostCenter,
+    Timesheet,
+    ActivityLog,
+)
 from app.api.deps import get_current_user
 
 router = APIRouter()
@@ -27,6 +38,12 @@ class WorkDayExceptionCreate(BaseModel):
     date: date
     day_type: WorkDayType
     remark: Optional[str] = None
+
+class AffectedTimesheetUser(BaseModel):
+    user_id: int
+    username: str
+    full_name: Optional[str] = None
+    hours: float
 
 
 def check_workday_modify_permission(session: Session, user: User, setting_id: int):
@@ -243,6 +260,126 @@ def read_workdays(
         query = query.where(WorkDay.date <= end_date)
     return session.exec(query).all()
 
+def get_affected_user_ids(session: Session, setting_id: int) -> List[int]:
+    """Returns user IDs governed by the given workday setting_id."""
+    setting = session.get(WorkDaySetting, setting_id)
+    is_default_setting = bool(setting and setting.is_default)
+
+    if is_default_setting:
+        explicit_other_cc_names = session.exec(
+            select(CostCenter.name).where(
+                CostCenter.workday_setting_id.is_not(None),
+                CostCenter.workday_setting_id != setting_id,
+            )
+        ).all()
+        if explicit_other_cc_names:
+            return list(
+                session.exec(
+                    select(User.id).where(
+                        or_(
+                            User.cost_center.is_(None),
+                            ~User.cost_center.in_(explicit_other_cc_names),
+                        )
+                    )
+                ).all()
+            )
+        return list(session.exec(select(User.id)).all())
+
+    cc_names = session.exec(
+        select(CostCenter.name).where(CostCenter.workday_setting_id == setting_id)
+    ).all()
+    if not cc_names:
+        return []
+    return list(
+        session.exec(select(User.id).where(User.cost_center.in_(cc_names))).all()
+    )
+
+
+def summarize_affected_timesheets(
+    session: Session, setting_id: int, target_date: date
+) -> List[AffectedTimesheetUser]:
+    """Returns per-user logged hours on target_date for users governed by setting_id."""
+    affected_user_ids = get_affected_user_ids(session, setting_id)
+    if not affected_user_ids:
+        return []
+
+    rows = session.exec(
+        select(User.id, User.username, User.full_name, func.sum(Timesheet.hours))
+        .join(Timesheet, Timesheet.user_id == User.id)
+        .where(
+            Timesheet.date == target_date,
+            Timesheet.user_id.in_(affected_user_ids),
+        )
+        .group_by(User.id, User.username, User.full_name)
+        .order_by(User.username)
+    ).all()
+
+    return [
+        AffectedTimesheetUser(
+            user_id=user_id,
+            username=username,
+            full_name=full_name,
+            hours=float(total_hours or 0.0),
+        )
+        for user_id, username, full_name, total_hours in rows
+    ]
+
+
+def delete_timesheets_for_off_day(
+    session: Session, setting_id: int, target_date: date, actor_user_id: int
+) -> int:
+    """Deletes timesheet entries on target_date for users governed by setting_id."""
+    affected_user_ids = get_affected_user_ids(session, setting_id)
+    if not affected_user_ids:
+        return 0
+
+    affected_summary = summarize_affected_timesheets(session, setting_id, target_date)
+    timesheets_to_delete = session.exec(
+        select(Timesheet).where(
+            Timesheet.date == target_date,
+            Timesheet.user_id.in_(affected_user_ids),
+        )
+    ).all()
+
+    deleted_count = len(timesheets_to_delete)
+    for ts in timesheets_to_delete:
+        session.delete(ts)
+
+    if deleted_count > 0:
+        user_summary_text = ", ".join(
+            f"{item.username} ({item.hours:.1f}h)" for item in affected_summary
+        )
+        session.add(
+            ActivityLog(
+                user_id=actor_user_id,
+                action="DELETE_OFF_DAY_TIMESHEETS",
+                details=(
+                    f"Deleted {deleted_count} timesheet(s) on {target_date} "
+                    f"for workday setting {setting_id}: {user_summary_text}"
+                ),
+            )
+        )
+
+    return deleted_count
+
+
+@router.get("/{setting_id}/{date_str}/affected-timesheets", response_model=List[AffectedTimesheetUser])
+def get_affected_timesheets(
+    setting_id: int,
+    date_str: str,
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Lists users with logged work on date_str who would be affected if set to OFF."""
+    check_workday_modify_permission(session, current_user, setting_id)
+    try:
+        target_date = date.fromisoformat(date_str)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format")
+
+    return summarize_affected_timesheets(session, setting_id, target_date)
+
+
 @router.post("/", response_model=WorkDay)
 def update_workday(
     data: WorkDayExceptionCreate,
@@ -267,20 +404,22 @@ def update_workday(
         existing.day_type = data.day_type
         existing.remark = data.remark
         session.add(existing)
-        session.commit()
-        session.refresh(existing)
-        return existing
+        result = existing
     else:
-        new_exception = WorkDay(
+        result = WorkDay(
             setting_id=data.setting_id,
             date=target_date,
             day_type=data.day_type,
             remark=data.remark
         )
-        session.add(new_exception)
-        session.commit()
-        session.refresh(new_exception)
-        return new_exception
+        session.add(result)
+
+    if data.day_type == WorkDayType.OFF:
+        delete_timesheets_for_off_day(session, data.setting_id, target_date, current_user.id)
+
+    session.commit()
+    session.refresh(result)
+    return result
 
 @router.delete("/{setting_id}/{date_str}")
 def delete_workday(
@@ -304,5 +443,7 @@ def delete_workday(
     
     if existing:
         session.delete(existing)
+        if d.weekday() >= 5:
+            delete_timesheets_for_off_day(session, setting_id, d, current_user.id)
         session.commit()
     return {"ok": True}

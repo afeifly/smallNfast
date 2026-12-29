@@ -100,10 +100,6 @@ let RealAPI = {
     let url = "/sampling_info?sampling_info_group=" + groupId
     RequestUtil.requestURLByGet(url, callback);
   },
-  login(username, password, callback) {
-    let url = `/login?username=${username}&password=${password}`;
-    RequestUtil.requestURLByGet(url, callback);
-  },
   getLocations(callback) {
     let url = '/LocationEditBean?is_logging_channel=false&get_locations=true';
     RequestUtil.requestURLByGet(url, callback);
@@ -285,10 +281,6 @@ let RealAPI = {
   },
   getSystemStatus(callback) {
     let url = '/system_catalogs/?%24hashtime=1563502480840'
-    RequestUtil.requestURLByGet(url, callback);
-  },
-  loginConfirm(user, psw, callback) {
-    let url = '/login?confirm=confirm&username=' + user + '&password=' + psw
     RequestUtil.requestURLByGet(url, callback);
   },
   createTask(json, callback) {

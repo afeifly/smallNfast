@@ -290,6 +290,9 @@ export function packModbusRtuRead(slaveId, funcCode, regAddr, regCount) {
  * @returns {{ success: boolean, byteCount?: number, data?: Uint8Array, error?: string, exceptionCode?: number }}
  */
 export function parseModbusRtuResponse(response, expectedFuncCode) {
+  if (!response || typeof response.length !== 'number') {
+    return { success: false, error: 'Invalid or empty Modbus RTU response' };
+  }
   const res = (response instanceof Uint8Array) ? response : new Uint8Array(response);
   if (res.length < 5) {
     return { success: false, error: 'Response packet too short for Modbus RTU (min 5 bytes)' };
@@ -360,18 +363,28 @@ export function packModbusTcpRead(transId, unitId, funcCode, regAddr, regCount) 
  * @returns {{ success: boolean, transId?: number, byteCount?: number, data?: Uint8Array, error?: string, exceptionCode?: number }}
  */
 export function parseModbusTcpResponse(response, expectedTransId, expectedFuncCode) {
+  if (!response || typeof response.length !== 'number') {
+    return { success: false, error: 'Invalid or empty Modbus TCP response' };
+  }
   const res = (response instanceof Uint8Array) ? response : new Uint8Array(response);
   if (res.length < 8) {
     return { success: false, error: 'Response too short for Modbus TCP header (min 8 bytes)' };
   }
 
   const transId = (res[0] << 8) | res[1];
+  const protoId = (res[2] << 8) | res[3];
+  if (protoId !== 0) {
+    return { success: false, error: `Invalid Modbus TCP Protocol ID (got 0x${protoId.toString(16)}, expected 0x0000)` };
+  }
   if (expectedTransId !== undefined && expectedTransId !== null && transId !== expectedTransId) {
     return { success: false, error: `Modbus TCP Transaction ID mismatch (got ${transId}, expected ${expectedTransId})` };
   }
 
   const func = res[7];
   if ((func & 0x80) === 0x80) {
+    if (res.length < 9) {
+      return { success: false, transId, error: 'Truncated Modbus TCP exception response' };
+    }
     const exCode = res[8];
     return {
       success: false,
@@ -1282,7 +1295,7 @@ export function parseCsOnlineMeasurementValues(rawPayload, expectedCount = undef
 
     results.push({
       channelIndex: i + 1,
-      value: (isInvalid || isNaN(val)) ? null : val,
+      value: (isInvalid || !Number.isFinite(val)) ? null : val,
       rawValue: val,
       resolution,
       unitIndex,

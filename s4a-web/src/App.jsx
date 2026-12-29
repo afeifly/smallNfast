@@ -792,8 +792,9 @@ function App() {
 
   React.useEffect(() => {
     if (typeof localStorage !== 'undefined') {
-      if (!localStorage.getItem('username')) {
-        localStorage.setItem('username', 'admin');
+      const existingUser = localStorage.getItem('username');
+      if (!existingUser || existingUser === 'admin') {
+        localStorage.setItem('username', 'local');
       }
     }
 

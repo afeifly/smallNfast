@@ -876,6 +876,43 @@ describe('modbusProtocol Engine', () => {
       expect(data[0].value).toBeCloseTo(240.0, 1);
     });
   });
+
+  describe('Malformed & Fuzzed Packet Resilience (CRA T-12)', () => {
+    it('safely rejects null, undefined, and truncated Modbus RTU/TCP frames without throwing', () => {
+      for (const bad of [null, undefined, [], [0x01], [0x01, 0x03, 0x00, 0x00]]) {
+        expect(parseModbusRtuResponse(bad, 3).success).toBe(false);
+        expect(parseModbusTcpResponse(bad, 1, 3).success).toBe(false);
+      }
+    });
+
+    it('rejects truncated 8-byte Modbus TCP exception frame and invalid Protocol ID', () => {
+      // 8-byte truncated exception (missing exception code byte at index 8)
+      const truncEx = new Uint8Array([0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01, 0x83]);
+      const r1 = parseModbusTcpResponse(truncEx, 1, 3);
+      expect(r1.success).toBe(false);
+      expect(r1.error).toMatch(/Truncated/i);
+
+      // Non-zero Protocol ID (0x1234 instead of 0x0000)
+      const badProto = new Uint8Array([0x00, 0x01, 0x12, 0x34, 0x00, 0x05, 0x01, 0x03, 0x02, 0x00, 0x0A]);
+      const r2 = parseModbusTcpResponse(badProto, 1, 3);
+      expect(r2.success).toBe(false);
+      expect(r2.error).toMatch(/Protocol ID/i);
+    });
+
+    it('rejects RTU frames with corrupted CRC-16 or oversized byteCount', () => {
+      // Valid-looking header claiming byteCount = 250 but only 7 bytes total
+      const oversized = new Uint8Array([0x01, 0x03, 250, 0x00, 0x01, 0x00, 0x00]);
+      expect(parseModbusRtuResponse(oversized, 3).success).toBe(false);
+    });
+
+    it('handles NaN/Infinity float32 values in parseCsOnlineMeasurementValues cleanly', () => {
+      // 7-byte payload: Float32 NaN (0x7FC00000 LE = [00, 00, C0, 7F]), res=2, unit=0 (non-consumption), status=0
+      const nanPayload = new Uint8Array([0x00, 0x00, 0xC0, 0x7F, 0x02, 0x00, 0x00]);
+      const res = parseCsOnlineMeasurementValues(nanPayload);
+      expect(res).toHaveLength(1);
+      expect(res[0].value).toBeNull();
+    });
+  });
 });
 
 

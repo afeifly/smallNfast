@@ -125,38 +125,50 @@ function createZip(sourceFileOrDir, outputZip) {
   }
 }
 
+export function prioritizeRuns(runs, preferredBranch = 'main') {
+  const preferred = runs.filter(r => r.head_branch === preferredBranch);
+  const others = runs.filter(r => r.head_branch !== preferredBranch);
+  return preferred.length > 0 ? [...preferred, ...others] : runs;
+}
+
 async function main() {
   console.log(`[sync:builds] Checking repository ${OWNER}/${REPO} for latest workflow run...`);
 
-  let runsData = await apiRequest(
-    `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?status=success&branch=main&per_page=1`
+  // Omit ?branch=main from the API query because GitHub's branch filter can lag
+  // behind recent runs; filter/prioritize head_branch === 'main' locally instead.
+  const runsData = await apiRequest(
+    `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?status=success&per_page=20`
   );
 
-  let latestRun = runsData.workflow_runs?.[0];
-  if (!latestRun) {
-    console.log('[sync:builds] No successful run on branch "main". Checking all branches...');
-    runsData = await apiRequest(
-      `https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?status=success&per_page=1`
-    );
-    latestRun = runsData.workflow_runs?.[0];
+  const allRuns = runsData.workflow_runs || [];
+  if (allRuns.length === 0) {
+    console.error('[sync:builds] No successful run found for workflow ' + WORKFLOW_FILE);
+    process.exit(1);
+  }
+
+  const candidateRuns = prioritizeRuns(allRuns, 'main');
+  let latestRun = null;
+  let artifacts = [];
+
+  for (const run of candidateRuns) {
+    const artifactsData = await apiRequest(run.artifacts_url);
+    const runArtifacts = artifactsData.artifacts || [];
+    if (runArtifacts.some(a => !a.expired)) {
+      latestRun = run;
+      artifacts = runArtifacts;
+      break;
+    }
+    console.log(`[sync:builds] Skipping Run #${run.run_number} (${run.head_sha.slice(0, 7)}) on "${run.head_branch}" - no active artifacts.`);
   }
 
   if (!latestRun) {
-    console.error('[sync:builds] No successful run found for workflow ' + WORKFLOW_FILE);
+    console.warn('[sync:builds] No runs with active artifacts found.');
     process.exit(1);
   }
 
   console.log(`[sync:builds] Found successful Run #${latestRun.run_number} (${latestRun.head_sha.slice(0, 7)}) on branch "${latestRun.head_branch}".`);
   console.log(`[sync:builds] Commit: "${latestRun.head_commit?.message?.split('\n')[0]}"`);
   console.log(`[sync:builds] Completed at: ${latestRun.updated_at}`);
-
-  const artifactsData = await apiRequest(latestRun.artifacts_url);
-  const artifacts = artifactsData.artifacts || [];
-
-  if (artifacts.length === 0) {
-    console.warn('[sync:builds] No artifacts found for this run.');
-    process.exit(1);
-  }
 
   console.log(`[sync:builds] Found ${artifacts.length} artifacts:`, artifacts.map(a => a.name).join(', '));
   console.log(`[sync:builds] Filter settings: Flavor = [${targetFlavor}], Platform = [${targetPlatform}]`);

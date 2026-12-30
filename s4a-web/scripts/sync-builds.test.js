@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { selectArtifacts } from './sync-builds.mjs';
+import { prioritizeRuns, selectArtifacts } from './sync-builds.mjs';
 
 const artifacts = ['Windows-EXE', 'macOS-DMG', 'Android-APK'].flatMap(platform =>
   ['full', 'basic', 'atlas'].map(flavor => ({ name: `S4A-${platform}-${flavor}` }))
@@ -38,5 +38,17 @@ describe('sync artifact selection', () => {
     expect(() => selectArtifacts(missing, 'all', 'all')).toThrow('s4a_basic_android.zip');
     expect(() => selectArtifacts([{ name: 'S4A-Android-APK-atlas', expired: true }], 'atlas', 'android'))
       .toThrow('atlas_basic_android.zip');
+  });
+});
+
+describe('prioritizeRuns', () => {
+  it('places preferred branch runs first while preserving order', () => {
+    const runs = [
+      { run_number: 106, head_branch: 'feat/test' },
+      { run_number: 105, head_branch: 'main' },
+      { run_number: 104, head_branch: 'main' },
+      { run_number: 103, head_branch: 'fix/other' },
+    ];
+    expect(prioritizeRuns(runs, 'main').map(r => r.run_number)).toEqual([105, 104, 106, 103]);
   });
 });
